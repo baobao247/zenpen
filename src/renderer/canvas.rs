@@ -119,6 +119,7 @@ impl CanvasRenderer {
         now: Instant,
         dpi_scale: f32,
         dirty_clip: Option<(i32, i32, i32, i32)>,
+        timer_pill: Option<(&str, bool)>,
     ) {
         if self.static_dirty {
             self.rebuild_static(state, highlighter_opacity);
@@ -128,7 +129,8 @@ impl CanvasRenderer {
         let can_use_region = dirty_clip.is_some()
             && state.fading_strokes.is_empty()
             && brush_ring.is_none()
-            && toast.is_none();
+            && toast.is_none()
+            && timer_pill.is_none();
 
         if let (true, Some((rx0, ry0, rx1, ry1))) = (can_use_region, dirty_clip) {
             let w = self.width as usize;
@@ -232,6 +234,10 @@ impl CanvasRenderer {
                 render_toast_pill(&mut self.composite, &t.text, dpi_scale);
             }
         }
+
+        if let Some((txt, urgent)) = timer_pill {
+            render_timer_pill(&mut self.composite, txt, urgent, dpi_scale);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -253,6 +259,7 @@ impl CanvasRenderer {
             highlighter_opacity,
             now,
             dpi_scale,
+            None,
             None,
         );
     }
@@ -848,5 +855,39 @@ fn render_toast_pill(dst: &mut Pixmap, text: &str, dpi_scale: f32) {
         font_size,
         [248, 250, 252, 255],
         "Segoe UI",
+    );
+}
+
+fn render_timer_pill(dst: &mut Pixmap, text: &str, urgent: bool, dpi_scale: f32) {
+    let s = dpi_scale.max(1.0);
+    let font_size = 18.0 * s;
+    let (tw, th) = measure_text_styled(text, font_size, "Segoe UI", true);
+    let pad_x = 20.0 * s;
+    let pad_y = 8.0 * s;
+    let pw = tw + pad_x * 2.0;
+    let ph = th + pad_y * 2.0;
+    let px = (dst.width() as f32 - pw) * 0.5;
+    let py = 20.0 * s;
+
+    let bg = if urgent {
+        Color::from_rgba8(127, 29, 29, 238)
+    } else {
+        Color::from_rgba8(18, 21, 28, 236)
+    };
+    let border = if urgent {
+        Color::from_rgba8(248, 113, 113, 210)
+    } else {
+        Color::from_rgba8(56, 189, 248, 150)
+    };
+    render_rounded_rect(dst, px, py, pw, ph, ph * 0.5, bg, Some((border, 1.3 * s)));
+    draw_text_onto_pixmap_styled(
+        dst,
+        text,
+        px + pad_x,
+        py + pad_y,
+        font_size,
+        [248, 250, 252, 255],
+        "Segoe UI",
+        true,
     );
 }

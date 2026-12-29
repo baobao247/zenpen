@@ -359,6 +359,7 @@ fn test_regional_compositing_matches_full_frame() {
         now,
         1.0,
         Some((10, 110, 250, 215)),
+        None,
     );
 
     assert_eq!(r_full.composite.data(), r_reg.composite.data());
@@ -431,5 +432,50 @@ fn test_ico_generation_valid_header() {
     assert!(bytes.len() > 2000, "ico too small: {}", bytes.len());
     assert_eq!(&bytes[0..4], &[0, 0, 1, 0]); // valid ICONDIR header
     assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 4); // 4 icon sizes
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn test_multi_page_scratchpad_isolation() {
+    let mut state = AppState::new();
+    assert_eq!(state.active_page, 0);
+    state.place_step_badge(10.0, 10.0, 1.0);
+    state.place_step_badge(20.0, 20.0, 1.0);
+    assert_eq!(state.page_item_counts(), [2, 0, 0]);
+
+    // Switch to page 2: starts empty with step counter 1.
+    assert_eq!(state.next_page(), 1);
+    assert_eq!(state.items.len(), 0);
+    assert_eq!(state.step_counter, 1);
+    state.place_step_badge(50.0, 50.0, 1.0);
+    assert_eq!(state.page_item_counts(), [2, 1, 0]);
+
+    // Undo on page 2 must NOT touch page 1.
+    assert!(state.undo());
+    assert_eq!(state.page_item_counts(), [2, 0, 0]);
+
+    // Back to page 1: items & step counter preserved!
+    assert_eq!(state.prev_page(), 0);
+    assert_eq!(state.items.len(), 2);
+    assert_eq!(state.step_counter, 3);
+}
+
+#[test]
+fn test_betatest001_config_magnifier_and_timer() {
+    let tmp = std::env::temp_dir().join("zenpen_test_betatest001.toml");
+    let cfg = AppConfig {
+        spotlight_style: SpotlightStyle::Magnifier,
+        magnifier_zoom: 3.0,
+        countdown_minutes: 15,
+        ..AppConfig::default()
+    };
+    cfg.save_to(&tmp).expect("save");
+    let loaded = AppConfig::load_from(&tmp);
+    assert_eq!(loaded.spotlight_style, SpotlightStyle::Magnifier);
+    assert!((loaded.magnifier_zoom - 3.0).abs() < 0.01);
+    assert_eq!(loaded.countdown_minutes, 15);
+    assert_eq!(SpotlightStyle::Halo.next(), SpotlightStyle::StageDim);
+    assert_eq!(SpotlightStyle::StageDim.next(), SpotlightStyle::Magnifier);
+    assert_eq!(SpotlightStyle::Magnifier.next(), SpotlightStyle::Halo);
     let _ = std::fs::remove_file(&tmp);
 }

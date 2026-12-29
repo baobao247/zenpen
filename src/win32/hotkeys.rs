@@ -1,9 +1,17 @@
-use crate::config::{HotkeyAction, HotkeyMap, MOD_ALT_FLAG, MOD_NOREPEAT_FLAG};
+use crate::config::{HotkeyAction, HotkeyMap, MOD_ALT_FLAG, MOD_CTRL_FLAG, MOD_NOREPEAT_FLAG, MOD_SHIFT_FLAG};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 
 pub const QUICK_COLOR_BASE_ID: i32 = 101;
 pub const QUICK_COLOR_COUNT: usize = 6;
+
+pub const PAGE_PREV_ID: i32 = 201;
+pub const PAGE_NEXT_ID: i32 = 202;
+pub const TIMER_TOGGLE_ID: i32 = 203;
+pub const TIMER_RESET_ID: i32 = 204;
+
+const VK_LEFT: u32 = 0x25;
+const VK_RIGHT: u32 = 0x27;
 
 #[derive(Default)]
 pub struct HotkeyManager {
@@ -45,6 +53,33 @@ impl HotkeyManager {
                 );
             }
         }
+        // Multi-page scratchpad & presentation timer shortcuts (non-fatal).
+        unsafe {
+            RegisterHotKey(
+                hwnd,
+                PAGE_PREV_ID,
+                MOD_CTRL_FLAG | MOD_ALT_FLAG | MOD_NOREPEAT_FLAG,
+                VK_LEFT,
+            );
+            RegisterHotKey(
+                hwnd,
+                PAGE_NEXT_ID,
+                MOD_CTRL_FLAG | MOD_ALT_FLAG | MOD_NOREPEAT_FLAG,
+                VK_RIGHT,
+            );
+            RegisterHotKey(
+                hwnd,
+                TIMER_TOGGLE_ID,
+                MOD_CTRL_FLAG | MOD_SHIFT_FLAG | MOD_NOREPEAT_FLAG,
+                b'T' as u32,
+            );
+            RegisterHotKey(
+                hwnd,
+                TIMER_RESET_ID,
+                MOD_CTRL_FLAG | MOD_ALT_FLAG | MOD_SHIFT_FLAG | MOD_NOREPEAT_FLAG,
+                b'T' as u32,
+            );
+        }
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -57,6 +92,11 @@ impl HotkeyManager {
         for i in 0..QUICK_COLOR_COUNT {
             unsafe {
                 UnregisterHotKey(hwnd, QUICK_COLOR_BASE_ID + i as i32);
+            }
+        }
+        for id in [PAGE_PREV_ID, PAGE_NEXT_ID, TIMER_TOGGLE_ID, TIMER_RESET_ID] {
+            unsafe {
+                UnregisterHotKey(hwnd, id);
             }
         }
     }

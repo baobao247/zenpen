@@ -140,6 +140,17 @@ pub enum SpotlightStyle {
     #[default]
     Halo,
     StageDim,
+    Magnifier,
+}
+
+impl SpotlightStyle {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Halo => Self::StageDim,
+            Self::StageDim => Self::Magnifier,
+            Self::Magnifier => Self::Halo,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +422,8 @@ pub struct AppConfig {
     pub toolbar_opacity: f32,
     pub toolbar_scale: f32,
     pub spotlight_style: SpotlightStyle,
+    pub magnifier_zoom: f32,
+    pub countdown_minutes: u32,
     pub fading_duration_secs: f32,
     pub highlighter_opacity: f32,
     pub spotlight_radius: f32,
@@ -435,6 +448,8 @@ impl Default for AppConfig {
             toolbar_opacity: 0.93,
             toolbar_scale: 1.0,
             spotlight_style: SpotlightStyle::Halo,
+            magnifier_zoom: 2.2,
+            countdown_minutes: 5,
             fading_duration_secs: 2.5,
             highlighter_opacity: 0.36,
             spotlight_radius: 28.0,
@@ -474,6 +489,12 @@ impl AppConfig {
             self.toolbar_scale = 1.0;
         }
         self.toolbar_scale = self.toolbar_scale.clamp(0.85, 1.25);
+
+        if !self.magnifier_zoom.is_finite() {
+            self.magnifier_zoom = 2.2;
+        }
+        self.magnifier_zoom = self.magnifier_zoom.clamp(1.5, 4.0);
+        self.countdown_minutes = self.countdown_minutes.clamp(1, 60);
 
         if self.screenshot_dir.trim().is_empty() {
             self.screenshot_dir = default_screenshot_dir().to_string_lossy().into_owned();
@@ -587,9 +608,16 @@ pub struct Strings {
     pub toast_transparent: &'static str,
     pub toast_spot_halo: &'static str,
     pub toast_spot_stage: &'static str,
+    pub toast_spot_mag: &'static str,
+    pub toast_welcome: &'static str,
+    pub toast_timer_up: &'static str,
+    pub toast_page_fmt: &'static str,
     pub toast_shortcuts_ok: &'static str,
     pub toast_shortcuts_err: &'static str,
     pub toast_step_reset: &'static str,
+    pub tray_timer_toggle: &'static str,
+    pub tray_timer_reset: &'static str,
+    pub tray_page_next: &'static str,
     pub settings_title: &'static str,
     pub tab_appearance: &'static str,
     pub tab_tools: &'static str,
@@ -610,6 +638,8 @@ pub struct Strings {
     pub lbl_spot_style: &'static str,
     pub spot_halo: &'static str,
     pub spot_stage: &'static str,
+    pub spot_mag: &'static str,
+    pub lbl_timer_min: &'static str,
     pub lbl_spot_radius: &'static str,
     pub lbl_spot_color: &'static str,
     pub lbl_fading_sec: &'static str,
@@ -662,7 +692,7 @@ impl Strings {
                 expand: "Mở thanh công cụ",
                 settings: "Cài đặt",
                 drag_hint: "Kéo để di chuyển",
-                tray_tooltip: "ZenPen — Vẽ màn hình tối giản",
+                tray_tooltip: "ZenPen betatest001 — Vẽ màn hình tối giản",
                 tray_show_toolbar: "Hiện thanh công cụ",
                 tray_hide_toolbar: "Ẩn thanh (Ghost Mode)",
                 tray_cursor_mode: "Về chế độ Con trỏ (Esc)",
@@ -685,9 +715,16 @@ impl Strings {
                 toast_transparent: "Nền trong suốt",
                 toast_spot_halo: "Vòng sáng Halo (60fps VSync)",
                 toast_spot_stage: "Màn tập trung Stage Dim",
+                toast_spot_mag: "Kính lúp Magnifier (2.2×)",
+                toast_welcome: "ZenPen betatest001 sẵn sàng! Ctrl+1 vẽ • Esc xuyên thấu • Ctrl+Alt+←/→ đổi trang",
+                toast_timer_up: "Hết giờ thuyết trình!",
+                toast_page_fmt: "Trang",
                 toast_shortcuts_ok: "Đã tạo shortcut Desktop & Start Menu!",
                 toast_shortcuts_err: "Không thể tạo shortcut",
                 toast_step_reset: "Đã đặt lại số bước về 1",
+                tray_timer_toggle: "Đồng hồ đếm ngược (Ctrl+Shift+T)",
+                tray_timer_reset: "Đặt lại / Ẩn đồng hồ (Ctrl+Alt+Shift+T)",
+                tray_page_next: "Chuyển trang vẽ (Ctrl+Alt+→)",
                 settings_title: "ZenPen — Cài đặt & Cá nhân hóa",
                 tab_appearance: "Giao diện",
                 tab_tools: "Công cụ",
@@ -706,8 +743,10 @@ impl Strings {
                 orient_horiz: "Ngang",
                 lbl_language: "Ngôn ngữ",
                 lbl_spot_style: "Kiểu vòng sáng chuột",
-                spot_halo: "Vòng sáng Halo",
-                spot_stage: "Màn tập trung",
+                spot_halo: "Halo Ring",
+                spot_stage: "Tập trung",
+                spot_mag: "Kính lúp 2.2×",
+                lbl_timer_min: "Thời gian đồng hồ thuyết trình",
                 lbl_spot_radius: "Bán kính vòng sáng",
                 lbl_spot_color: "Màu vòng sáng",
                 lbl_fading_sec: "Thời gian laser tự mờ",
@@ -756,7 +795,7 @@ impl Strings {
                 expand: "Expand Toolbar",
                 settings: "Settings",
                 drag_hint: "Drag to move",
-                tray_tooltip: "ZenPen — Minimal Screen Annotation",
+                tray_tooltip: "ZenPen betatest001 — Minimal Screen Annotation",
                 tray_show_toolbar: "Show Toolbar",
                 tray_hide_toolbar: "Hide Toolbar (Ghost Mode)",
                 tray_cursor_mode: "Cursor Mode (Esc)",
@@ -779,9 +818,16 @@ impl Strings {
                 toast_transparent: "Transparent overlay",
                 toast_spot_halo: "Spotlight Halo (60fps VSync)",
                 toast_spot_stage: "Focus Stage Dim",
+                toast_spot_mag: "Live Magnifier Loupe (2.2×)",
+                toast_welcome: "ZenPen betatest001 ready! Ctrl+1 draw • Esc click-through • Ctrl+Alt+←/→ pages",
+                toast_timer_up: "Time's up!",
+                toast_page_fmt: "Page",
                 toast_shortcuts_ok: "Created Desktop & Start Menu shortcuts!",
                 toast_shortcuts_err: "Failed to create shortcuts",
                 toast_step_reset: "Step counter reset to 1",
+                tray_timer_toggle: "Countdown Timer (Ctrl+Shift+T)",
+                tray_timer_reset: "Reset / Hide Timer (Ctrl+Alt+Shift+T)",
+                tray_page_next: "Next Canvas Page (Ctrl+Alt+→)",
                 settings_title: "ZenPen — Settings & Personalization",
                 tab_appearance: "Appearance",
                 tab_tools: "Tools",
@@ -802,6 +848,8 @@ impl Strings {
                 lbl_spot_style: "Spotlight Style",
                 spot_halo: "Halo Ring",
                 spot_stage: "Stage Dim",
+                spot_mag: "Magnifier",
+                lbl_timer_min: "Presentation Timer Duration",
                 lbl_spot_radius: "Spotlight Radius",
                 lbl_spot_color: "Spotlight Color",
                 lbl_fading_sec: "Laser Fade Duration",

@@ -29,6 +29,9 @@ pub const MENU_LANG_VI: usize = 106;
 pub const MENU_LANG_EN: usize = 107;
 pub const MENU_OPEN_SHOTS: usize = 108;
 pub const MENU_EXIT: usize = 109;
+pub const MENU_PAGE_NEXT: usize = 110;
+pub const MENU_TIMER_TOGGLE: usize = 111;
+pub const MENU_TIMER_RESET: usize = 112;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -223,6 +226,10 @@ impl TrayIcon {
                 MF_STRING,
             );
             add(MENU_CLEAR, st.tray_clear, MF_STRING);
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            add(MENU_PAGE_NEXT, st.tray_page_next, MF_STRING);
+            add(MENU_TIMER_TOGGLE, st.tray_timer_toggle, MF_STRING);
+            add(MENU_TIMER_RESET, st.tray_timer_reset, MF_STRING);
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
             add(MENU_SETTINGS, st.tray_settings, MF_STRING);
             add(MENU_OPEN_SHOTS, st.tray_open_screenshots, MF_STRING);

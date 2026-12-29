@@ -9,6 +9,10 @@ use tiny_skia::{
     Stroke, Transform,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, PeekMessageW,
@@ -18,8 +22,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const CLASS_NAME: &str = "ZenPen_SpotlightWnd_V2";
+const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 
 type DwmFlushFn = unsafe extern "system" fn() -> i32;
+type SetWindowDisplayAffinityFn = unsafe extern "system" fn(HWND, u32) -> i32;
 
 fn load_dwm_flush() -> Option<DwmFlushFn> {
     unsafe {
@@ -35,12 +41,26 @@ fn load_dwm_flush() -> Option<DwmFlushFn> {
     }
 }
 
+fn exclude_window_from_capture(hwnd: HWND) {
+    unsafe {
+        let lib = LoadLibraryW(wide_null("user32.dll").as_ptr());
+        if lib.is_null() {
+            return;
+        }
+        if let Some(proc) = GetProcAddress(lib, c"SetWindowDisplayAffinity".as_ptr() as *const u8) {
+            let f: SetWindowDisplayAffinityFn = std::mem::transmute(proc);
+            f(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
+}
+
 struct SpotlightShared {
     enabled: bool,
     temp_hidden: bool,
     quit: bool,
     style: SpotlightStyle,
     radius_px: f32,
+    zoom: f32,
     color: [u8; 4],
     dpi_scale: f32,
     vscreen: VirtualScreen,
@@ -66,10 +86,15 @@ fn render_halo_pixmap(size: i32, radius: f32, color: [u8; 4], dpi_scale: f32) ->
     let c = size as f32 * 0.5;
     let outer_r = (radius + 14.0 * dpi_scale).min(c - 1.0);
 
-    // Smooth radial glow gradient for a polished studio halo look.
     let stops = vec![
-        GradientStop::new(0.0, Color::from_rgba8(color[0], color[1], color[2], (color[3] as f32 * 0.65) as u8)),
-        GradientStop::new(0.72, Color::from_rgba8(color[0], color[1], color[2], (color[3] as f32 * 0.48) as u8)),
+        GradientStop::new(
+            0.0,
+            Color::from_rgba8(color[0], color[1], color[2], (color[3] as f32 * 0.65) as u8),
+        ),
+        GradientStop::new(
+            0.72,
+            Color::from_rgba8(color[0], color[1], color[2], (color[3] as f32 * 0.48) as u8),
+        ),
         GradientStop::new(0.90, Color::from_rgba8(color[0], color[1], color[2], 24)),
         GradientStop::new(1.0, Color::TRANSPARENT),
     ];
@@ -84,17 +109,15 @@ fn render_halo_pixmap(size: i32, radius: f32, color: [u8; 4], dpi_scale: f32) ->
         let mut pb = PathBuilder::new();
         pb.push_circle(c, c, outer_r);
         if let Some(p) = pb.finish() {
-            let mut paint = Paint {
+            let paint = Paint {
                 shader: grad,
                 anti_alias: true,
                 ..Paint::default()
             };
-            let _ = &mut paint;
             pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
         }
     }
 
-    // Crisp luminous inner ring.
     let mut ring_pb = PathBuilder::new();
     ring_pb.push_circle(c, c, radius);
     if let Some(p) = ring_pb.finish() {
@@ -110,8 +133,6 @@ fn render_halo_pixmap(size: i32, radius: f32, color: [u8; 4], dpi_scale: f32) ->
     pm
 }
 
-/// Fills a Stage Dim overlay BGRA buffer with a dark focus curtain and a smooth feathered
-/// transparent circular cutout centered at `(cx, cy)` relative to the virtual screen.
 fn fill_stage_dim_bgra(
     bgra: &mut [u8],
     width: i32,
@@ -133,7 +154,6 @@ fn fill_stage_dim_bgra(
         let dy_sq = dy * dy;
         let row = &mut bgra[(y as usize) * w * 4..((y as usize) + 1) * w * 4];
         if dy_sq >= r_out_sq {
-            // Fast path outside the spotlight band.
             for px in row.as_chunks_mut::<4>().0.iter_mut() {
                 px[0] = 0;
                 px[1] = 0;
@@ -151,7 +171,6 @@ fn fill_stage_dim_bgra(
                 dim_alpha
             } else {
                 let t = ((d_sq.sqrt() - r_inner) / feather).clamp(0.0, 1.0);
-                // Smoothstep falloff.
                 let s = t * t * (3.0 - 2.0 * t);
                 (s * dim_alpha as f32).round() as u8
             };
@@ -159,6 +178,119 @@ fn fill_stage_dim_bgra(
             px[1] = 0;
             px[2] = 0;
             px[3] = a;
+        }
+    }
+}
+
+/// Captures desktop region around `(cx, cy)` and renders a sleek circular zoomed loupe.
+fn render_magnifier_frame(
+    dst_bgra: &mut [u8],
+    lens_size: i32,
+    cx: i32,
+    cy: i32,
+    zoom: f32,
+    ring_color: [u8; 4],
+    dpi_scale: f32,
+) {
+    let src_w = ((lens_size as f32) / zoom.clamp(1.5, 4.0)).round().max(16.0) as i32;
+    let src_h = src_w;
+    let src_x = cx - src_w / 2;
+    let src_y = cy - src_h / 2;
+
+    let mut src_bgra = vec![0u8; (src_w as usize) * (src_h as usize) * 4];
+    unsafe {
+        let screen_dc = GetDC(ptr::null_mut());
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if !mem_dc.is_null() {
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: src_w,
+                    biHeight: -src_h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed(); 1],
+            };
+            let mut bits: *mut std::ffi::c_void = ptr::null_mut();
+            let hbm = CreateDIBSection(
+                screen_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                ptr::null_mut(),
+                0,
+            );
+            if !hbm.is_null() && !bits.is_null() {
+                let old = SelectObject(mem_dc, hbm);
+                BitBlt(mem_dc, 0, 0, src_w, src_h, screen_dc, src_x, src_y, SRCCOPY);
+                let slice = std::slice::from_raw_parts(bits as *const u8, src_bgra.len());
+                src_bgra.copy_from_slice(slice);
+                SelectObject(mem_dc, old);
+                DeleteObject(hbm);
+            }
+            DeleteDC(mem_dc);
+        }
+        ReleaseDC(ptr::null_mut(), screen_dc);
+    }
+
+    let sz = lens_size as usize;
+    let half = lens_size as f32 * 0.5;
+    let ring_w = 3.0 * dpi_scale.max(1.0);
+    let inner_r = half - ring_w - 1.5;
+    let outer_r = half - 1.0;
+
+    for y in 0..sz {
+        let dy = y as f32 + 0.5 - half;
+        for x in 0..sz {
+            let dx = x as f32 + 0.5 - half;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let di = (y * sz + x) * 4;
+            if dist > outer_r {
+                dst_bgra[di] = 0;
+                dst_bgra[di + 1] = 0;
+                dst_bgra[di + 2] = 0;
+                dst_bgra[di + 3] = 0;
+                continue;
+            }
+            if dist >= inner_r {
+                // Smooth antialiased ring border.
+                let edge_aa = (outer_r - dist).clamp(0.0, 1.0);
+                let a = (edge_aa * 245.0).round() as u8;
+                let af = a as f32 / 255.0;
+                dst_bgra[di] = (ring_color[2] as f32 * af) as u8;
+                dst_bgra[di + 1] = (ring_color[1] as f32 * af) as u8;
+                dst_bgra[di + 2] = (ring_color[0] as f32 * af) as u8;
+                dst_bgra[di + 3] = a;
+                continue;
+            }
+
+            // Crisp nearest-center zoom with subtle center reticle dot.
+            if dist <= 2.2 * dpi_scale.max(1.0) {
+                dst_bgra[di] = ring_color[2];
+                dst_bgra[di + 1] = ring_color[1];
+                dst_bgra[di + 2] = ring_color[0];
+                dst_bgra[di + 3] = 255;
+                continue;
+            }
+
+            let sx = (((x as f32) / lens_size as f32) * src_w as f32)
+                .floor()
+                .clamp(0.0, (src_w - 1) as f32) as usize;
+            let sy = (((y as f32) / lens_size as f32) * src_h as f32)
+                .floor()
+                .clamp(0.0, (src_h - 1) as f32) as usize;
+            let si = (sy * src_w as usize + sx) * 4;
+            dst_bgra[di] = src_bgra[si];
+            dst_bgra[di + 1] = src_bgra[si + 1];
+            dst_bgra[di + 2] = src_bgra[si + 2];
+            dst_bgra[di + 3] = 255;
         }
     }
 }
@@ -192,19 +324,22 @@ fn spotlight_thread_main(shared: Arc<(Mutex<SpotlightShared>, Condvar)>) {
     if hwnd.is_null() {
         return;
     }
+    // Critical for Magnifier: prevents capturing the lens itself (zero feedback loop!).
+    exclude_window_from_capture(hwnd);
 
     let dwm_flush = load_dwm_flush();
     let mut halo_surface: Option<LayeredSurface> = None;
     let mut stage_surface: Option<LayeredSurface> = None;
+    let mut mag_surface: Option<LayeredSurface> = None;
     let mut visible = false;
     let mut last_cursor = (i32::MIN, i32::MIN);
     let mut halo_size = 128i32;
+    let mut mag_size = 180i32;
     let mut frame_counter: u32 = 0;
     let mut active_style = SpotlightStyle::Halo;
 
     let (lock, cvar) = &*shared;
     loop {
-        // Drain messages for this thread's window so Windows never flags it hung.
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
             while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -220,8 +355,8 @@ fn spotlight_thread_main(shared: Arc<(Mutex<SpotlightShared>, Condvar)>) {
                     unsafe { ShowWindow(hwnd, SW_HIDE) };
                     visible = false;
                     last_cursor = (i32::MIN, i32::MIN);
-                    // Free StageDim memory while hidden to keep RAM minimal.
                     stage_surface = None;
+                    mag_surface = None;
                 }
                 st = cvar.wait(st).unwrap();
             }
@@ -233,6 +368,7 @@ fn spotlight_thread_main(shared: Arc<(Mutex<SpotlightShared>, Condvar)>) {
             (
                 st.style,
                 st.radius_px,
+                st.zoom,
                 st.color,
                 st.dpi_scale,
                 st.vscreen,
@@ -240,7 +376,7 @@ fn spotlight_thread_main(shared: Arc<(Mutex<SpotlightShared>, Condvar)>) {
             )
         };
 
-        let (style, radius_px, color, dpi_scale, vscreen, dirty) = snapshot;
+        let (style, radius_px, zoom, color, dpi_scale, vscreen, dirty) = snapshot;
         let style_changed = style != active_style;
         active_style = style;
 
@@ -248,6 +384,7 @@ fn spotlight_thread_main(shared: Arc<(Mutex<SpotlightShared>, Condvar)>) {
             match style {
                 SpotlightStyle::Halo => {
                     stage_surface = None;
+                    mag_surface = None;
                     let r = (radius_px * dpi_scale).clamp(16.0, 88.0);
                     let needed = ((r * 2.0 + 34.0 * dpi_scale).ceil() as i32).max(64);
                     halo_size = needed;
@@ -265,6 +402,7 @@ fn spotlight_thread_main(shared: Arc<(Mutex<SpotlightShared>, Condvar)>) {
                 }
                 SpotlightStyle::StageDim => {
                     halo_surface = None;
+                    mag_surface = None;
                     let surf = stage_surface.get_or_insert_with(|| {
                         LayeredSurface::new(vscreen.width, vscreen.height).expect("stage surface")
                     });
@@ -283,6 +421,30 @@ fn spotlight_thread_main(shared: Arc<(Mutex<SpotlightShared>, Condvar)>) {
                     surf.present_full(hwnd, vscreen.x, vscreen.y);
                     last_cursor = (pt.x, pt.y);
                 }
+                SpotlightStyle::Magnifier => {
+                    halo_surface = None;
+                    stage_surface = None;
+                    let needed = ((176.0 * dpi_scale).round() as i32).clamp(120, 280);
+                    mag_size = needed;
+                    let surf = mag_surface.get_or_insert_with(|| {
+                        LayeredSurface::new(needed, needed).expect("mag surface")
+                    });
+                    let _ = surf.resize(needed, needed);
+                    let mut pt = POINT { x: 0, y: 0 };
+                    unsafe { GetCursorPos(&mut pt) };
+                    render_magnifier_frame(
+                        surf.pixels_mut(),
+                        mag_size,
+                        pt.x,
+                        pt.y,
+                        zoom,
+                        color,
+                        dpi_scale,
+                    );
+                    let half = mag_size / 2;
+                    surf.present_full(hwnd, pt.x - half, pt.y - half);
+                    last_cursor = (pt.x, pt.y);
+                }
             }
             if !visible {
                 unsafe {
@@ -292,14 +454,12 @@ fn spotlight_thread_main(shared: Arc<(Mutex<SpotlightShared>, Condvar)>) {
             }
         }
 
-        // Track cursor every DWM VSync frame (60–144 FPS!).
         let mut pt = POINT { x: 0, y: 0 };
         if unsafe { GetCursorPos(&mut pt) } != 0 {
             let moved = pt.x != last_cursor.0 || pt.y != last_cursor.1;
             frame_counter = frame_counter.wrapping_add(1);
             match style {
                 SpotlightStyle::Halo => {
-                    // Refresh Z-order periodically so drawing on the Canvas NEVER hides the halo.
                     if moved || frame_counter.is_multiple_of(12) {
                         let half = halo_size / 2;
                         unsafe {
@@ -346,10 +506,41 @@ fn spotlight_thread_main(shared: Arc<(Mutex<SpotlightShared>, Condvar)>) {
                         last_cursor = (pt.x, pt.y);
                     }
                 }
+                SpotlightStyle::Magnifier => {
+                    // Refresh live lens every frame when moving or every 4th frame for live video/canvas under lens.
+                    if moved || frame_counter.is_multiple_of(4) {
+                        if let Some(surf) = mag_surface.as_mut() {
+                            render_magnifier_frame(
+                                surf.pixels_mut(),
+                                mag_size,
+                                pt.x,
+                                pt.y,
+                                zoom,
+                                color,
+                                dpi_scale,
+                            );
+                            let half = mag_size / 2;
+                            surf.present_full(hwnd, pt.x - half, pt.y - half);
+                            if frame_counter.is_multiple_of(12) {
+                                unsafe {
+                                    SetWindowPos(
+                                        hwnd,
+                                        HWND_TOPMOST,
+                                        pt.x - half,
+                                        pt.y - half,
+                                        0,
+                                        0,
+                                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+                                    );
+                                }
+                            }
+                        }
+                        last_cursor = (pt.x, pt.y);
+                    }
+                }
             }
         }
 
-        // Wait for next DWM VSync (native 60Hz/120Hz/144Hz!), or short fallback sleep.
         let flushed = match dwm_flush {
             Some(f) => unsafe { f() == 0 },
             None => false,
@@ -367,6 +558,7 @@ fn spotlight_thread_main(shared: Arc<(Mutex<SpotlightShared>, Condvar)>) {
 impl SpotlightWindow {
     pub fn new(
         radius_px: f32,
+        zoom: f32,
         color: [u8; 4],
         style: SpotlightStyle,
         dpi_scale: f32,
@@ -379,6 +571,7 @@ impl SpotlightWindow {
                 quit: false,
                 style,
                 radius_px,
+                zoom,
                 color,
                 dpi_scale: dpi_scale.max(1.0),
                 vscreen,
@@ -400,6 +593,7 @@ impl SpotlightWindow {
     pub fn update_style(
         &mut self,
         radius_px: f32,
+        zoom: f32,
         color: [u8; 4],
         style: SpotlightStyle,
         dpi_scale: f32,
@@ -407,6 +601,7 @@ impl SpotlightWindow {
         let (lock, cvar) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
             st.radius_px = radius_px;
+            st.zoom = zoom;
             st.color = color;
             st.style = style;
             st.dpi_scale = dpi_scale.max(1.0);

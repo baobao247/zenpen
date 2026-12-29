@@ -1,0 +1,41 @@
+================================================================
+   ZenPen (betatest001) — HƯỚNG DẪN NHANH / QUICK START GUIDE
+   Windows 10/11 (x64) • 100% Rust Native • Miễn phí • Nhẹ mượt
+================================================================
+
+CÁCH CÀI ĐẶT / INSTALL:
+- Cách 1 (Nhanh nhất / Portable): Mở trực tiếp ZenPen.exe là dùng ngay!
+- Cách 2 (Có shortcut): Chạy Install_ZenPen.bat để cài vào máy và
+  tạo shortcut trên Desktop & Start Menu (không cần quyền Admin).
+- Gỡ cài đặt / Uninstall: Chạy Uninstall_ZenPen.bat.
+
+PHÍM TẮT CHÍNH / DEFAULT HOTKEYS:
+  Esc hoặc Ctrl+Shift+C   : Con trỏ xuyên thấu (an toàn, thoát chế độ vẽ)
+  Ctrl+1                  : Bút vẽ (giữ Shift để kẻ đường thẳng chuẩn 15°)
+  Ctrl+2                  : Bút dạ quang (không chồng màu đậm)
+  Ctrl+3                  : Tẩy nét thông minh
+  Ctrl+4                  : Hình & Mũi tên (bấm tiếp đổi hình; Shift khóa đều)
+  Ctrl+5                  : Gõ chữ trực tiếp (hỗ trợ 100% EVKey/UniKey)
+  Ctrl+6                  : Bút laser tự mờ (Fading Ink)
+  Ctrl+7                  : Đổi nền Bảng (Trong suốt / Bảng trắng / Bảng đen)
+  Ctrl+8                  : Vòng sáng chuột 60–144 FPS
+                            (Chuột phải nút Vòng sáng để đổi: Halo / Stage / Kính lúp 2.2×)
+  Alt+1 .. Alt+6          : Đổi nhanh 6 màu đầu tiên
+  Ctrl+Alt+← / →          : Chuyển qua lại 3 trang vẽ độc lập (Page 1/2/3)
+  Ctrl+Shift+T            : Bật / Tạm dừng đồng hồ đếm ngược thuyết trình
+  Ctrl+Alt+Shift+T        : Đặt lại / Ẩn đồng hồ
+  Ctrl+Z / Ctrl+Y         : Hoàn tác / Làm lại (global: Ctrl+Shift+Z / Y)
+  Ctrl+Shift+H            : Ẩn / Hiện mực tạm thời
+  Ctrl+Shift+X            : Xóa sạch trang hiện tại (hoàn tác được!)
+  Ctrl+Shift+S            : Chụp màn hình (tự Copy Clipboard + lưu PNG)
+  Ctrl+Shift+G            : Ghost Mode (ẩn/hiện thanh công cụ)
+  Ctrl+Alt+Shift+Q        : Thoát khẩn cấp
+
+MẸO NHANH:
+- Lăn con lăn chuột khi đang vẽ để chỉnh nhanh độ dày nét.
+- Bấm vào chấm màu trên thanh để mở Popout chọn màu, cỡ nét,
+  Đánh số bước 1-2-3, Viền/Phủ mờ và Nét liền/Đứt.
+- Nhấp chuột phải vào icon ZenPen ở khay hệ thống (System Tray)
+  hoặc bấm icon bánh răng để mở Cài đặt & Đổi Theme (5 chủ đề đẹp).
+
+GitHub: https://github.com/baobao247/zenpen

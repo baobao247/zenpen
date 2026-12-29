@@ -8,7 +8,10 @@ use crate::state::{
     AppState, BoardMode, BoundingBox, DrawableItem, FadingStroke, StrokePoint, Tool, PRESET_WIDTHS,
 };
 use crate::win32::canvas_wnd::CanvasWindow;
-use crate::win32::hotkeys::{HotkeyManager, QUICK_COLOR_BASE_ID, QUICK_COLOR_COUNT};
+use crate::win32::hotkeys::{
+    HotkeyManager, PAGE_NEXT_ID, PAGE_PREV_ID, QUICK_COLOR_BASE_ID, QUICK_COLOR_COUNT,
+    TIMER_RESET_ID, TIMER_TOGGLE_ID,
+};
 use crate::win32::screenshot::{
     copy_rgba_to_clipboard, render_snip_overlay, save_rgba_png, ScreenSnapshot,
 };
@@ -18,7 +21,8 @@ use crate::win32::spotlight_wnd::SpotlightWindow;
 use crate::win32::toolbar_wnd::{PopoutItem, ToolbarSlot, ToolbarWindow};
 use crate::win32::tray::{
     TrayIcon, MENU_CLEAR, MENU_CURSOR_MODE, MENU_EXIT, MENU_LANG_EN, MENU_LANG_VI,
-    MENU_OPEN_SHOTS, MENU_SETTINGS, MENU_TOGGLE_INK, MENU_TOGGLE_TOOLBAR, WM_TRAY_CALLBACK,
+    MENU_OPEN_SHOTS, MENU_PAGE_NEXT, MENU_SETTINGS, MENU_TIMER_RESET, MENU_TIMER_TOGGLE,
+    MENU_TOGGLE_INK, MENU_TOGGLE_TOOLBAR, WM_TRAY_CALLBACK,
 };
 use crate::win32::{register_window_class, system_dpi_scale, wide_null, VirtualScreen};
 use std::cell::RefCell;
@@ -80,6 +84,25 @@ unsafe extern "system" fn msg_host_proc(
                 with_app(|a| a.quick_select_color(idx));
                 return 0;
             }
+            match id {
+                PAGE_PREV_ID => {
+                    with_app(|a| a.action_switch_page_delta(-1));
+                    return 0;
+                }
+                PAGE_NEXT_ID => {
+                    with_app(|a| a.action_switch_page_delta(1));
+                    return 0;
+                }
+                TIMER_TOGGLE_ID => {
+                    with_app(|a| a.action_toggle_timer());
+                    return 0;
+                }
+                TIMER_RESET_ID => {
+                    with_app(|a| a.action_reset_timer());
+                    return 0;
+                }
+                _ => {}
+            }
             if let Some(action) = HotkeyAction::from_id(id) {
                 with_app(|a| a.handle_hotkey(action));
             }
@@ -101,6 +124,13 @@ unsafe extern "system" fn msg_host_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+struct CountdownTimer {
+    remaining_secs: u32,
+    running: bool,
+    visible: bool,
+    last_tick: Instant,
+}
+
 pub struct AppController {
     pub config: AppConfig,
     pub state: AppState,
@@ -120,12 +150,14 @@ pub struct AppController {
     last_pen_pressure: f32,
     brush_ring: Option<BrushRing>,
     toast: Option<CanvasToast>,
+    timer: CountdownTimer,
     snip_snapshot: Option<ScreenSnapshot>,
 }
 
 impl AppController {
     pub fn start() -> Result<(), &'static str> {
         let gdiplus = GdiPlusGuard::init().map_err(|_| "GdiplusStartup failed")?;
+        let first_run = !AppConfig::config_path().exists();
         let mut config = AppConfig::load();
         config.sanitize();
         config.launch_at_startup = shortcuts::is_windows_startup_enabled();
@@ -166,6 +198,7 @@ impl AppController {
         let toolbar = ToolbarWindow::new(tx, ty, dpi_scale)?;
         let spotlight = SpotlightWindow::new(
             config.spotlight_radius,
+            config.magnifier_zoom,
             config.spotlight_color,
             config.spotlight_style,
             dpi_scale,
@@ -174,6 +207,7 @@ impl AppController {
         let mut hotkeys = HotkeyManager::new();
         hotkeys.register_all(msg_hwnd, &config.hotkeys);
         let tray = TrayIcon::new(msg_hwnd, config.language);
+        let initial_secs = config.countdown_minutes.saturating_mul(60);
 
         let mut controller = Self {
             config,
@@ -194,11 +228,26 @@ impl AppController {
             last_pen_pressure: 1.0,
             brush_ring: None,
             toast: None,
+            timer: CountdownTimer {
+                remaining_secs: initial_secs,
+                running: false,
+                visible: false,
+                last_tick: Instant::now(),
+            },
             snip_snapshot: None,
         };
         controller.render_canvas(None);
         controller.render_toolbar();
         controller.toolbar.set_visible(true);
+        if first_run {
+            let msg = controller.strings().toast_welcome;
+            controller.toast = Some(CanvasToast {
+                text: msg.to_string(),
+                expires_at: Instant::now() + Duration::from_millis(4200),
+            });
+            controller.ensure_anim_timer();
+            controller.render_canvas(None);
+        }
 
         APP_INSTANCE.with(|cell| {
             *cell.borrow_mut() = Some(controller);
@@ -256,7 +305,8 @@ impl AppController {
         let now = Instant::now();
         let active = !self.state.fading_strokes.is_empty()
             || self.brush_ring.as_ref().is_some_and(|r| now < r.expires_at)
-            || self.toast.as_ref().is_some_and(|t| now < t.expires_at);
+            || self.toast.as_ref().is_some_and(|t| now < t.expires_at)
+            || self.timer.running;
         self.canvas.set_anim_timer(active);
     }
 
@@ -306,6 +356,17 @@ impl AppController {
         };
 
         let clip = dirty.and_then(|bb| bb.to_clamped_i32(self.renderer.width, self.renderer.height));
+        let timer_buf = if self.timer.visible {
+            let mins = self.timer.remaining_secs / 60;
+            let secs = self.timer.remaining_secs % 60;
+            Some((
+                format!("{mins:02}:{secs:02}"),
+                self.timer.remaining_secs <= 30,
+            ))
+        } else {
+            None
+        };
+        let timer_pill = timer_buf.as_ref().map(|(s, u)| (s.as_str(), *u));
 
         self.renderer.render_frame_region(
             &self.state,
@@ -316,6 +377,7 @@ impl AppController {
             now,
             self.dpi_scale,
             clip,
+            timer_pill,
         );
 
         let src = self.renderer.composite.data();
@@ -326,6 +388,7 @@ impl AppController {
             if self.state.fading_strokes.is_empty()
                 && self.brush_ring.is_none()
                 && self.toast.is_none()
+                && timer_pill.is_none()
             {
                 copy_rgba_to_bgra_rect(
                     src,
@@ -513,12 +576,10 @@ impl AppController {
     }
 
     fn toggle_spotlight_style(&mut self) {
-        self.config.spotlight_style = match self.config.spotlight_style {
-            SpotlightStyle::Halo => SpotlightStyle::StageDim,
-            SpotlightStyle::StageDim => SpotlightStyle::Halo,
-        };
+        self.config.spotlight_style = self.config.spotlight_style.next();
         self.spotlight.update_style(
             self.config.spotlight_radius,
+            self.config.magnifier_zoom,
             self.config.spotlight_color,
             self.config.spotlight_style,
             self.dpi_scale,
@@ -530,10 +591,45 @@ impl AppController {
         let msg = match self.config.spotlight_style {
             SpotlightStyle::Halo => self.strings().toast_spot_halo,
             SpotlightStyle::StageDim => self.strings().toast_spot_stage,
+            SpotlightStyle::Magnifier => self.strings().toast_spot_mag,
         };
         let _ = self.config.save();
         self.show_toast(msg);
         self.render_toolbar();
+    }
+
+    pub fn action_switch_page_delta(&mut self, delta: i32) {
+        let idx = if delta < 0 {
+            self.state.prev_page()
+        } else {
+            self.state.next_page()
+        };
+        self.renderer.invalidate_static();
+        let label = format!("{} {} / 3", self.strings().toast_page_fmt, idx + 1);
+        self.show_toast(label);
+        self.render_toolbar();
+    }
+
+    pub fn action_toggle_timer(&mut self) {
+        if !self.timer.visible || self.timer.remaining_secs == 0 {
+            self.timer.remaining_secs = self.config.countdown_minutes.saturating_mul(60);
+            self.timer.visible = true;
+            self.timer.running = true;
+            self.timer.last_tick = Instant::now();
+        } else {
+            self.timer.running = !self.timer.running;
+            self.timer.last_tick = Instant::now();
+        }
+        self.ensure_anim_timer();
+        self.render_canvas(None);
+    }
+
+    pub fn action_reset_timer(&mut self) {
+        self.timer.running = false;
+        self.timer.visible = false;
+        self.timer.remaining_secs = self.config.countdown_minutes.saturating_mul(60);
+        self.ensure_anim_timer();
+        self.render_canvas(None);
     }
 
     pub fn action_toggle_ghost_mode(&mut self) {
@@ -947,11 +1043,30 @@ impl AppController {
                 changed = true;
             }
         }
+        if self.timer.running && now.duration_since(self.timer.last_tick) >= Duration::from_secs(1) {
+            self.timer.last_tick = now;
+            if self.timer.remaining_secs > 0 {
+                self.timer.remaining_secs -= 1;
+                changed = true;
+                if self.timer.remaining_secs == 0 {
+                    self.timer.running = false;
+                    let msg = self.strings().toast_timer_up;
+                    self.toast = Some(CanvasToast {
+                        text: msg.to_string(),
+                        expires_at: now + Duration::from_millis(3500),
+                    });
+                }
+            }
+        }
 
         if changed {
             self.render_canvas(None);
         }
-        if !still_fading && self.brush_ring.is_none() && self.toast.is_none() {
+        if !still_fading
+            && self.brush_ring.is_none()
+            && self.toast.is_none()
+            && !self.timer.running
+        {
             self.canvas.set_anim_timer(false);
         }
     }
@@ -1175,6 +1290,9 @@ impl AppController {
             MENU_CURSOR_MODE => self.handle_hotkey(HotkeyAction::Cursor),
             MENU_TOGGLE_INK => self.action_toggle_hide_ink(),
             MENU_CLEAR => self.action_clear(),
+            MENU_PAGE_NEXT => self.action_switch_page_delta(1),
+            MENU_TIMER_TOGGLE => self.action_toggle_timer(),
+            MENU_TIMER_RESET => self.action_reset_timer(),
             MENU_SETTINGS => self.open_settings(),
             MENU_LANG_VI => self.set_language(Language::Vi),
             MENU_LANG_EN => self.set_language(Language::En),
@@ -1231,10 +1349,14 @@ impl AppController {
                 self.tray.update_language(self.config.language);
                 self.spotlight.update_style(
                     self.config.spotlight_radius,
+                    self.config.magnifier_zoom,
                     self.config.spotlight_color,
                     self.config.spotlight_style,
                     self.dpi_scale,
                 );
+                if !self.timer.running && !self.timer.visible {
+                    self.timer.remaining_secs = self.config.countdown_minutes.saturating_mul(60);
+                }
                 let _ = self.config.save();
                 self.renderer.invalidate_static();
                 self.render_canvas(None);

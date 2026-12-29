@@ -400,6 +400,14 @@ pub enum HistoryAction {
     Clear(Vec<DrawableItem>),
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CanvasPage {
+    pub items: Vec<DrawableItem>,
+    pub undo_stack: Vec<HistoryAction>,
+    pub redo_stack: Vec<HistoryAction>,
+    pub step_counter: u32,
+}
+
 #[derive(Debug)]
 pub struct AppState {
     pub tool: Tool,
@@ -413,10 +421,12 @@ pub struct AppState {
     pub ink_hidden: bool,
     pub spotlight_enabled: bool,
     pub ghost_mode: bool,
+    pub active_page: usize,
     pub items: Vec<DrawableItem>,
     pub fading_strokes: Vec<FadingStroke>,
     undo_stack: Vec<HistoryAction>,
     redo_stack: Vec<HistoryAction>,
+    pages: [CanvasPage; 3],
     active_erase_batch: Vec<(usize, DrawableItem)>,
 }
 
@@ -440,12 +450,64 @@ impl AppState {
             ink_hidden: false,
             spotlight_enabled: false,
             ghost_mode: false,
+            active_page: 0,
             items: Vec::new(),
             fading_strokes: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            pages: [
+                CanvasPage { step_counter: 1, ..CanvasPage::default() },
+                CanvasPage { step_counter: 1, ..CanvasPage::default() },
+                CanvasPage { step_counter: 1, ..CanvasPage::default() },
+            ],
             active_erase_batch: Vec::new(),
         }
+    }
+
+    /// Switches to canvas page `0..3`, preserving each page's drawings, undo/redo stacks & step counter.
+    pub fn switch_page(&mut self, idx: usize) -> bool {
+        let target = idx % self.pages.len();
+        if target == self.active_page {
+            return false;
+        }
+        // Save current active state into its slot.
+        let cur = self.active_page;
+        self.pages[cur].items = std::mem::take(&mut self.items);
+        self.pages[cur].undo_stack = std::mem::take(&mut self.undo_stack);
+        self.pages[cur].redo_stack = std::mem::take(&mut self.redo_stack);
+        self.pages[cur].step_counter = self.step_counter;
+
+        // Swap target page in.
+        self.active_page = target;
+        self.items = std::mem::take(&mut self.pages[target].items);
+        self.undo_stack = std::mem::take(&mut self.pages[target].undo_stack);
+        self.redo_stack = std::mem::take(&mut self.pages[target].redo_stack);
+        self.step_counter = self.pages[target].step_counter.max(1);
+        self.active_erase_batch.clear();
+        self.ink_hidden = false;
+        true
+    }
+
+    pub fn next_page(&mut self) -> usize {
+        let next = (self.active_page + 1) % self.pages.len();
+        self.switch_page(next);
+        self.active_page
+    }
+
+    pub fn prev_page(&mut self) -> usize {
+        let prev = (self.active_page + self.pages.len() - 1) % self.pages.len();
+        self.switch_page(prev);
+        self.active_page
+    }
+
+    pub fn page_item_counts(&self) -> [usize; 3] {
+        let mut counts = [
+            self.pages[0].items.len(),
+            self.pages[1].items.len(),
+            self.pages[2].items.len(),
+        ];
+        counts[self.active_page] = self.items.len();
+        counts
     }
 
     pub fn effective_width(&self) -> f32 {
