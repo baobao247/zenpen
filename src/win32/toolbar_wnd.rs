@@ -1,7 +1,7 @@
-use crate::config::{HotkeyAction, Strings, ToolbarOrientation};
+use crate::config::{HotkeyAction, Strings, ThemePalette, ToolbarOrientation};
 use crate::renderer::canvas::render_rounded_rect;
 use crate::renderer::icons::{draw_icon, IconKind};
-use crate::renderer::text::{draw_text_onto_pixmap, measure_text};
+use crate::renderer::text::{draw_text_onto_pixmap, measure_text, measure_text_styled};
 use crate::state::{
     AppState, BoardMode, ShapeKind, Tool, PALETTE_COLORS, PRESET_WIDTHS,
 };
@@ -11,19 +11,27 @@ use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, SetWindowPos,
     ShowWindow, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE,
     SW_SHOWNOACTIVATE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_RBUTTONDOWN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-};
 
 const TOOLBAR_CLASS: &str = "ZenPen_ToolbarWnd";
 const POPOUT_CLASS: &str = "ZenPen_PopoutWnd";
 const TOOLTIP_CLASS: &str = "ZenPen_TooltipWnd";
+
+fn c_rgb(rgb: [u8; 3], a: u8) -> Color {
+    Color::from_rgba8(rgb[0], rgb[1], rgb[2], a)
+}
+
+fn c_rgba(rgba: [u8; 4]) -> Color {
+    Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3])
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarSlot {
@@ -62,6 +70,10 @@ pub enum PopoutItem {
     Color(usize),
     Width(usize),
     Shape(ShapeKind),
+    StepStamp,
+    ToggleFill,
+    ToggleDash,
+    ResetStep,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -179,6 +191,7 @@ pub struct ToolbarWindow {
     pub width: i32,
     pub height: i32,
     pub dpi_scale: f32,
+    pub ui_scale: f32,
     pub slots: Vec<SlotHit>,
     pub dividers: Vec<(f32, f32, f32, f32)>,
     pub popout_hits: Vec<PopoutHit>,
@@ -228,8 +241,8 @@ impl ToolbarWindow {
                 WS_POPUP,
                 x + 60,
                 y,
-                160,
-                220,
+                190,
+                250,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 hinst,
@@ -256,22 +269,19 @@ impl ToolbarWindow {
             return Err("CreateWindowExW toolbar failed");
         }
 
-        let surface = LayeredSurface::new(64, 64)?;
-        let popout_surface = LayeredSurface::new(160, 160)?;
-        let tooltip_surface = LayeredSurface::new(180, 32)?;
-
         Ok(Self {
             hwnd,
             popout_hwnd,
             tooltip_hwnd,
-            surface,
-            popout_surface,
-            tooltip_surface,
+            surface: LayeredSurface::new(64, 64)?,
+            popout_surface: LayeredSurface::new(190, 220)?,
+            tooltip_surface: LayeredSurface::new(180, 32)?,
             pos_x: x,
             pos_y: y,
             width: 64,
             height: 64,
             dpi_scale: dpi_scale.max(1.0),
+            ui_scale: 1.0,
             slots: Vec::new(),
             dividers: Vec::new(),
             popout_hits: Vec::new(),
@@ -283,6 +293,10 @@ impl ToolbarWindow {
             win_anchor: (x, y),
             visible: false,
         })
+    }
+
+    fn effective_scale(&self) -> f32 {
+        self.dpi_scale * self.ui_scale.clamp(0.85, 1.25)
     }
 
     pub fn set_visible(&mut self, visible: bool) {
@@ -322,7 +336,13 @@ impl ToolbarWindow {
         unsafe { SetCapture(self.hwnd) };
     }
 
-    pub fn update_drag(&mut self, vs: VirtualScreen, state: &AppState, strings: Strings) -> bool {
+    pub fn update_drag(
+        &mut self,
+        vs: VirtualScreen,
+        state: &AppState,
+        strings: Strings,
+        theme: &ThemePalette,
+    ) -> bool {
         if !self.dragging {
             return false;
         }
@@ -346,7 +366,7 @@ impl ToolbarWindow {
                 );
             }
             if self.popout_open {
-                self.render_popout(state, strings, vs);
+                self.render_popout(state, strings, theme, vs);
             }
         }
         true
@@ -375,11 +395,17 @@ impl ToolbarWindow {
             .map(|h| h.item)
     }
 
-    pub fn toggle_popout(&mut self, state: &AppState, strings: Strings, vs: VirtualScreen) {
+    pub fn toggle_popout(
+        &mut self,
+        state: &AppState,
+        strings: Strings,
+        theme: &ThemePalette,
+        vs: VirtualScreen,
+    ) {
         self.popout_open = !self.popout_open;
         if self.popout_open {
             self.hide_tooltip();
-            self.render_popout(state, strings, vs);
+            self.render_popout(state, strings, theme, vs);
             unsafe { ShowWindow(self.popout_hwnd, SW_SHOWNOACTIVATE) };
         } else {
             unsafe { ShowWindow(self.popout_hwnd, SW_HIDE) };
@@ -403,6 +429,7 @@ impl ToolbarWindow {
         label: &str,
         hotkey: Option<String>,
         orient: ToolbarOrientation,
+        theme: &ThemePalette,
         vs: VirtualScreen,
     ) {
         let Some(hit) = self.slots.iter().find(|s| s.slot == slot) else {
@@ -432,8 +459,8 @@ impl ToolbarWindow {
             pw as f32 - 1.0,
             ph as f32 - 1.0,
             7.0 * s,
-            Color::from_rgba8(17, 20, 27, 240),
-            Some((Color::from_rgba8(255, 255, 255, 42), 1.0)),
+            c_rgb(theme.bg, 242),
+            Some((c_rgba(theme.border), 1.0)),
         );
         draw_text_onto_pixmap(
             &mut pm,
@@ -441,7 +468,7 @@ impl ToolbarWindow {
             9.0 * s,
             5.0 * s,
             fs,
-            [241, 245, 249, 255],
+            [theme.text[0], theme.text[1], theme.text[2], 255],
             "Segoe UI",
         );
 
@@ -484,14 +511,10 @@ impl ToolbarWindow {
         }
     }
 
-    fn compute_layout(
-        &mut self,
-        orient: ToolbarOrientation,
-        compact: bool,
-    ) {
+    fn compute_layout(&mut self, orient: ToolbarOrientation, compact: bool) {
         self.slots.clear();
         self.dividers.clear();
-        let s = self.dpi_scale;
+        let s = self.effective_scale();
 
         if compact {
             let sz = (40.0 * s).round();
@@ -557,7 +580,8 @@ impl ToolbarWindow {
                 for (gi, group) in groups.iter().enumerate() {
                     if gi > 0 {
                         let dy = cur + (div_gap - 1.0) * 0.5;
-                        self.dividers.push((pad + 5.0 * s, dy, w - pad * 2.0 - 10.0 * s, 1.0));
+                        self.dividers
+                            .push((pad + 5.0 * s, dy, w - pad * 2.0 - 10.0 * s, 1.0));
                         cur += div_gap;
                     }
                     for &slot in *group {
@@ -589,7 +613,8 @@ impl ToolbarWindow {
                 for (gi, group) in groups.iter().enumerate() {
                     if gi > 0 {
                         let dx = cur + (div_gap - 1.0) * 0.5;
-                        self.dividers.push((dx, pad + 5.0 * s, 1.0, h - pad * 2.0 - 10.0 * s));
+                        self.dividers
+                            .push((dx, pad + 5.0 * s, 1.0, h - pad * 2.0 - 10.0 * s));
                         cur += div_gap;
                     }
                     for &slot in *group {
@@ -609,13 +634,18 @@ impl ToolbarWindow {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         state: &AppState,
         orient: ToolbarOrientation,
         compact: bool,
+        ui_scale: f32,
+        theme: &ThemePalette,
+        strings: Strings,
         vs: VirtualScreen,
     ) {
+        self.ui_scale = ui_scale.clamp(0.85, 1.25);
         self.compute_layout(orient, compact);
         let (cx, cy) = vs.clamp_window_pos(self.pos_x, self.pos_y, self.width, self.height);
         self.pos_x = cx;
@@ -623,9 +653,8 @@ impl ToolbarWindow {
 
         let _ = self.surface.resize(self.width, self.height);
         let mut pm = Pixmap::new(self.width as u32, self.height as u32).unwrap();
-        let s = self.dpi_scale;
+        let s = self.effective_scale();
 
-        // Frosted dark pill backdrop + crisp glass border.
         let radius = if compact {
             self.width as f32 * 0.5
         } else {
@@ -638,30 +667,24 @@ impl ToolbarWindow {
             self.width as f32 - 1.0,
             self.height as f32 - 1.0,
             radius,
-            Color::from_rgba8(18, 21, 28, 236),
-            Some((Color::from_rgba8(255, 255, 255, 38), 1.0 * s)),
+            c_rgb(theme.bg, theme.toolbar_alpha),
+            Some((c_rgba(theme.border), 1.0 * s)),
         );
 
-        // Group dividers.
         for &(dx, dy, dw, dh) in &self.dividers {
-            render_rounded_rect(
-                &mut pm,
-                dx,
-                dy,
-                dw,
-                dh,
-                0.5,
-                Color::from_rgba8(255, 255, 255, 28),
-                None,
-            );
+            render_rounded_rect(&mut pm, dx, dy, dw, dh, 0.5, c_rgba(theme.border), None);
         }
 
-        let accent = Color::from_rgba8(56, 189, 248, 255);
-        let accent_bg = Color::from_rgba8(56, 189, 248, 52);
-        let active_ring = Color::from_rgba8(56, 189, 248, 175);
-        let hover_bg = Color::from_rgba8(255, 255, 255, 26);
-        let icon_fg = Color::from_rgba8(226, 232, 240, 255);
-        let muted_fg = Color::from_rgba8(100, 116, 139, 255);
+        let accent = c_rgb(theme.accent, 255);
+        let accent_bg = c_rgb(theme.accent, if theme.is_light { 40 } else { 52 });
+        let active_ring = c_rgb(theme.accent, 175);
+        let hover_bg = if theme.is_light {
+            Color::from_rgba8(15, 23, 42, 18)
+        } else {
+            Color::from_rgba8(255, 255, 255, 26)
+        };
+        let icon_fg = c_rgb(theme.text, 245);
+        let muted_fg = c_rgb(theme.muted, 200);
 
         for hit in &self.slots {
             let is_hover = self.hover_slot == Some(hit.slot);
@@ -670,7 +693,7 @@ impl ToolbarWindow {
                 ToolbarSlot::Pen => state.tool == Tool::Pen,
                 ToolbarSlot::Highlighter => state.tool == Tool::Highlighter,
                 ToolbarSlot::Eraser => state.tool == Tool::Eraser,
-                ToolbarSlot::Shape => state.tool.is_shape(),
+                ToolbarSlot::Shape => state.tool.is_shape() || state.tool == Tool::StepStamp,
                 ToolbarSlot::Text => state.tool == Tool::Text,
                 ToolbarSlot::Laser => state.tool == Tool::FadingInk,
                 ToolbarSlot::ColorDot => self.popout_open,
@@ -721,13 +744,18 @@ impl ToolbarWindow {
                     pm.fill_path(&p, &fill, FillRule::Winding, Transform::identity(), None);
 
                     let mut ring = Paint::default();
-                    ring.set_color_rgba8(255, 255, 255, 210);
+                    ring.set_color(c_rgb(theme.text, 210));
                     ring.anti_alias = true;
-                    let st = Stroke {
-                        width: 1.6 * s,
-                        ..Stroke::default()
-                    };
-                    pm.stroke_path(&p, &ring, &st, Transform::identity(), None);
+                    pm.stroke_path(
+                        &p,
+                        &ring,
+                        &Stroke {
+                            width: 1.6 * s,
+                            ..Stroke::default()
+                        },
+                        Transform::identity(),
+                        None,
+                    );
                 }
                 continue;
             }
@@ -742,11 +770,15 @@ impl ToolbarWindow {
                 ),
                 ToolbarSlot::Eraser => (IconKind::Eraser, if is_active { accent } else { icon_fg }),
                 ToolbarSlot::Shape => {
-                    let sk = match state.active_shape {
-                        ShapeKind::Arrow => IconKind::Arrow,
-                        ShapeKind::Line => IconKind::Line,
-                        ShapeKind::Rectangle => IconKind::Rect,
-                        ShapeKind::Ellipse => IconKind::Ellipse,
+                    let sk = if state.tool == Tool::StepStamp {
+                        IconKind::StepBadge
+                    } else {
+                        match state.active_shape {
+                            ShapeKind::Arrow => IconKind::Arrow,
+                            ShapeKind::Line => IconKind::Line,
+                            ShapeKind::Rectangle => IconKind::Rect,
+                            ShapeKind::Ellipse => IconKind::Ellipse,
+                        }
                     };
                     (sk, if is_active { accent } else { icon_fg })
                 }
@@ -802,26 +834,34 @@ impl ToolbarWindow {
         self.surface.present_full(self.hwnd, self.pos_x, self.pos_y);
 
         if self.popout_open {
-            self.render_popout(state, Strings::for_lang(crate::config::Language::Vi), vs);
+            self.render_popout(state, strings, theme, vs);
         }
     }
 
-    pub fn render_popout(&mut self, state: &AppState, _strings: Strings, vs: VirtualScreen) {
+    pub fn render_popout(
+        &mut self,
+        state: &AppState,
+        strings: Strings,
+        theme: &ThemePalette,
+        vs: VirtualScreen,
+    ) {
         let s = self.dpi_scale;
         let pad = 12.0 * s;
-        let swatch = 22.0 * s;
+        let swatch = 24.0 * s;
         let gap = 7.0 * s;
         let cols = 4usize;
         let rows = 3usize;
 
-        let inner_w = cols as f32 * swatch + (cols - 1) as f32 * gap;
+        let inner_w = (cols as f32 * swatch + (cols - 1) as f32 * gap).max(158.0 * s);
         let w = (inner_w + pad * 2.0).ceil() as i32;
         let color_block_h = rows as f32 * swatch + (rows - 1) as f32 * gap;
         let size_row_y = pad + color_block_h + 12.0 * s;
         let size_row_h = 28.0 * s;
         let shape_row_y = size_row_y + size_row_h + 10.0 * s;
         let shape_row_h = 28.0 * s;
-        let h = (shape_row_y + shape_row_h + pad).ceil() as i32;
+        let style_row_y = shape_row_y + shape_row_h + 8.0 * s;
+        let style_row_h = 24.0 * s;
+        let h = (style_row_y + style_row_h + pad).ceil() as i32;
 
         self.popout_hits.clear();
         let _ = self.popout_surface.resize(w, h);
@@ -834,23 +874,31 @@ impl ToolbarWindow {
             w as f32 - 1.0,
             h as f32 - 1.0,
             12.0 * s,
-            Color::from_rgba8(18, 21, 28, 244),
-            Some((Color::from_rgba8(255, 255, 255, 42), 1.0 * s)),
+            c_rgb(theme.bg, 246),
+            Some((c_rgba(theme.border), 1.0 * s)),
         );
 
+        let accent_bg = c_rgb(theme.accent, if theme.is_light { 42 } else { 56 });
+        let hov_bg = if theme.is_light {
+            Color::from_rgba8(15, 23, 42, 18)
+        } else {
+            Color::from_rgba8(255, 255, 255, 24)
+        };
+
         // 12 color swatches (4×3).
+        let sw_cell = inner_w / cols as f32;
         for (idx, rgb) in PALETTE_COLORS.iter().enumerate() {
             let col = idx % cols;
             let row = idx / cols;
-            let x = pad + col as f32 * (swatch + gap);
+            let x = pad + col as f32 * sw_cell;
             let y = pad + row as f32 * (swatch + gap);
-            let cx = x + swatch * 0.5;
+            let cx = x + sw_cell * 0.5;
             let cy = y + swatch * 0.5;
             let is_sel = state.color_index == idx;
             let is_hov = self.hover_popout == Some(PopoutItem::Color(idx));
 
             let mut pb = PathBuilder::new();
-            pb.push_circle(cx, cy, swatch * 0.44);
+            pb.push_circle(cx, cy, swatch * 0.42);
             if let Some(p) = pb.finish() {
                 let mut fill = Paint::default();
                 fill.set_color_rgba8(rgb[0], rgb[1], rgb[2], 255);
@@ -859,39 +907,35 @@ impl ToolbarWindow {
 
                 let mut border = Paint::default();
                 if is_sel {
-                    border.set_color_rgba8(255, 255, 255, 255);
+                    border.set_color(c_rgb(theme.text, 255));
                 } else if is_hov {
-                    border.set_color_rgba8(56, 189, 248, 220);
+                    border.set_color(c_rgb(theme.accent, 230));
                 } else {
-                    border.set_color_rgba8(255, 255, 255, 55);
+                    border.set_color(c_rgba(theme.border));
                 }
                 border.anti_alias = true;
-                let st = Stroke {
-                    width: if is_sel { 2.2 * s } else { 1.0 * s },
-                    ..Stroke::default()
-                };
-                pm.stroke_path(&p, &border, &st, Transform::identity(), None);
+                pm.stroke_path(
+                    &p,
+                    &border,
+                    &Stroke {
+                        width: if is_sel { 2.2 * s } else { 1.0 * s },
+                        ..Stroke::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
             }
             self.popout_hits.push(PopoutHit {
                 item: PopoutItem::Color(idx),
                 x,
                 y,
-                w: swatch,
+                w: sw_cell,
                 h: swatch,
             });
         }
 
         // Divider
-        render_rounded_rect(
-            &mut pm,
-            pad,
-            size_row_y - 6.0 * s,
-            inner_w,
-            1.0,
-            0.5,
-            Color::from_rgba8(255, 255, 255, 28),
-            None,
-        );
+        render_rounded_rect(&mut pm, pad, size_row_y - 6.0 * s, inner_w, 1.0, 0.5, c_rgba(theme.border), None);
 
         // 4 brush width dots.
         let cell_w = inner_w / 4.0;
@@ -908,20 +952,16 @@ impl ToolbarWindow {
                     cell_w - 2.0,
                     size_row_h,
                     7.0 * s,
-                    if is_sel {
-                        Color::from_rgba8(56, 189, 248, 56)
-                    } else {
-                        Color::from_rgba8(255, 255, 255, 24)
-                    },
+                    if is_sel { accent_bg } else { hov_bg },
                     None,
                 );
             }
-            let r = (2.2 + i as f32 * 2.1) * s;
+            let r = (2.2 + i as f32 * 2.0) * s;
             let mut pb = PathBuilder::new();
             pb.push_circle(x + cell_w * 0.5, y + size_row_h * 0.5, r);
             if let Some(p) = pb.finish() {
                 let mut fill = Paint::default();
-                fill.set_color_rgba8(241, 245, 249, 255);
+                fill.set_color(c_rgb(theme.text, 245));
                 fill.anti_alias = true;
                 pm.fill_path(&p, &fill, FillRule::Winding, Transform::identity(), None);
             }
@@ -935,67 +975,149 @@ impl ToolbarWindow {
         }
 
         // Divider
-        render_rounded_rect(
-            &mut pm,
-            pad,
-            shape_row_y - 5.0 * s,
-            inner_w,
-            1.0,
-            0.5,
-            Color::from_rgba8(255, 255, 255, 28),
-            None,
-        );
+        render_rounded_rect(&mut pm, pad, shape_row_y - 5.0 * s, inner_w, 1.0, 0.5, c_rgba(theme.border), None);
 
-        // 4 shape quick-pickers.
-        for (i, kind) in ShapeKind::ALL.iter().enumerate() {
-            let x = pad + i as f32 * cell_w;
+        // 5 shape quick-pickers: Arrow, Line, Rect, Ellipse, StepBadge (1-2-3!).
+        let sh_w = inner_w / 5.0;
+        let shape_items: [(PopoutItem, IconKind, bool); 5] = [
+            (
+                PopoutItem::Shape(ShapeKind::Arrow),
+                IconKind::Arrow,
+                state.active_shape == ShapeKind::Arrow && state.tool.is_shape(),
+            ),
+            (
+                PopoutItem::Shape(ShapeKind::Line),
+                IconKind::Line,
+                state.active_shape == ShapeKind::Line && state.tool.is_shape(),
+            ),
+            (
+                PopoutItem::Shape(ShapeKind::Rectangle),
+                IconKind::Rect,
+                state.active_shape == ShapeKind::Rectangle && state.tool.is_shape(),
+            ),
+            (
+                PopoutItem::Shape(ShapeKind::Ellipse),
+                IconKind::Ellipse,
+                state.active_shape == ShapeKind::Ellipse && state.tool.is_shape(),
+            ),
+            (
+                PopoutItem::StepStamp,
+                IconKind::StepBadge,
+                state.tool == Tool::StepStamp,
+            ),
+        ];
+        for (i, (item, icon, is_sel)) in shape_items.iter().enumerate() {
+            let x = pad + i as f32 * sh_w;
             let y = shape_row_y;
-            let is_sel = state.active_shape == *kind && state.tool.is_shape();
-            let is_hov = self.hover_popout == Some(PopoutItem::Shape(*kind));
-            if is_sel || is_hov {
+            let is_hov = self.hover_popout == Some(*item);
+            if *is_sel || is_hov {
                 render_rounded_rect(
                     &mut pm,
                     x + 1.0,
                     y,
-                    cell_w - 2.0,
+                    sh_w - 2.0,
                     shape_row_h,
                     7.0 * s,
-                    if is_sel {
-                        Color::from_rgba8(56, 189, 248, 56)
-                    } else {
-                        Color::from_rgba8(255, 255, 255, 24)
-                    },
+                    if *is_sel { accent_bg } else { hov_bg },
                     None,
                 );
             }
-            let icon = match kind {
-                ShapeKind::Arrow => IconKind::Arrow,
-                ShapeKind::Line => IconKind::Line,
-                ShapeKind::Rectangle => IconKind::Rect,
-                ShapeKind::Ellipse => IconKind::Ellipse,
-            };
             draw_icon(
                 &mut pm,
-                icon,
-                x + cell_w * 0.5,
+                *icon,
+                x + sh_w * 0.5,
                 y + shape_row_h * 0.5,
-                16.0 * s,
-                if is_sel {
-                    Color::from_rgba8(56, 189, 248, 255)
+                15.5 * s,
+                if *is_sel {
+                    c_rgb(theme.accent, 255)
                 } else {
-                    Color::from_rgba8(226, 232, 240, 255)
+                    c_rgb(theme.text, 240)
                 },
             );
             self.popout_hits.push(PopoutHit {
-                item: PopoutItem::Shape(*kind),
+                item: *item,
                 x,
                 y,
-                w: cell_w,
+                w: sh_w,
                 h: shape_row_h,
             });
         }
 
-        // Position popout beside color dot, clamped inside virtual screen.
+        // Compact style chips row: Fill/Outline | Dash/Solid | Reset Step #1.
+        let chip_gap = 5.0 * s;
+        let chip_w = (inner_w - chip_gap * 2.0) / 3.0;
+        let chips: [(PopoutItem, &str, bool); 3] = [
+            (
+                PopoutItem::ToggleFill,
+                if state.shape_style.filled {
+                    strings.shape_fill
+                } else {
+                    strings.shape_outline
+                },
+                state.shape_style.filled,
+            ),
+            (
+                PopoutItem::ToggleDash,
+                if state.shape_style.dashed {
+                    strings.shape_dashed
+                } else {
+                    strings.shape_solid
+                },
+                state.shape_style.dashed,
+            ),
+            (PopoutItem::ResetStep, strings.step_reset, false),
+        ];
+        for (i, (item, lbl, active)) in chips.iter().enumerate() {
+            let x = pad + i as f32 * (chip_w + chip_gap);
+            let y = style_row_y;
+            let is_hov = self.hover_popout == Some(*item);
+            render_rounded_rect(
+                &mut pm,
+                x,
+                y,
+                chip_w,
+                style_row_h,
+                6.0 * s,
+                if *active {
+                    accent_bg
+                } else if is_hov {
+                    hov_bg
+                } else {
+                    c_rgb(theme.surface, 180)
+                },
+                Some((
+                    if *active {
+                        c_rgb(theme.accent, 180)
+                    } else {
+                        c_rgba(theme.border)
+                    },
+                    1.0,
+                )),
+            );
+            let (tw, th) = measure_text_styled(lbl, 10.2 * s, "Segoe UI", *active);
+            draw_text_onto_pixmap(
+                &mut pm,
+                lbl,
+                x + (chip_w - tw) * 0.5,
+                y + (style_row_h - th) * 0.5,
+                10.2 * s,
+                [
+                    if *active { theme.accent[0] } else { theme.text[0] },
+                    if *active { theme.accent[1] } else { theme.text[1] },
+                    if *active { theme.accent[2] } else { theme.text[2] },
+                    255,
+                ],
+                "Segoe UI",
+            );
+            self.popout_hits.push(PopoutHit {
+                item: *item,
+                x,
+                y,
+                w: chip_w,
+                h: style_row_h,
+            });
+        }
+
         let mut rc = windows_sys::Win32::Foundation::RECT {
             left: 0,
             top: 0,

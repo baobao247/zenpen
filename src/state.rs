@@ -1,4 +1,4 @@
-use crate::geometry::item_hit_test;
+use crate::geometry::{item_hit_test, shape_exact_bounds};
 use std::time::Instant;
 
 pub const PALETTE_COLORS: [[u8; 3]; 12] = [
@@ -16,11 +16,13 @@ pub const PALETTE_COLORS: [[u8; 3]; 12] = [
     [0xA3, 0xE6, 0x35], // Neon Lime
 ];
 
-pub const SPOTLIGHT_PRESETS: [[u8; 4]; 4] = [
-    [250, 204, 21, 140], // Yellow
-    [56, 189, 248, 140], // Sky Blue
-    [244, 63, 94, 140],  // Rose
-    [74, 222, 128, 140], // Mint
+pub const SPOTLIGHT_PRESETS: [[u8; 4]; 6] = [
+    [250, 204, 21, 145], // Yellow
+    [56, 189, 248, 145], // Sky Blue
+    [244, 63, 94, 145],  // Rose
+    [74, 222, 128, 145], // Mint
+    [167, 139, 250, 145], // Violet
+    [255, 255, 255, 135], // White
 ];
 
 pub const PRESET_WIDTHS: [f32; 4] = [3.0, 6.0, 12.0, 22.0];
@@ -54,6 +56,12 @@ impl ShapeKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShapeStyle {
+    pub filled: bool,
+    pub dashed: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Cursor,
@@ -61,6 +69,7 @@ pub enum Tool {
     Highlighter,
     Eraser,
     Shape(ShapeKind),
+    StepStamp,
     Text,
     FadingInk,
 }
@@ -191,6 +200,21 @@ impl BoundingBox {
             && self.min_y <= other.max_y
             && self.max_y >= other.min_y
     }
+
+    pub fn to_clamped_i32(&self, max_w: u32, max_h: u32) -> Option<(i32, i32, i32, i32)> {
+        if !self.is_valid() {
+            return None;
+        }
+        let x0 = (self.min_x.floor() as i32).clamp(0, max_w as i32);
+        let y0 = (self.min_y.floor() as i32).clamp(0, max_h as i32);
+        let x1 = (self.max_x.ceil() as i32).clamp(0, max_w as i32);
+        let y1 = (self.max_y.ceil() as i32).clamp(0, max_h as i32);
+        if x1 > x0 && y1 > y0 {
+            Some((x0, y0, x1, y1))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +232,17 @@ pub enum DrawableItem {
         end: (f32, f32),
         color: [u8; 3],
         width: f32,
+        filled: bool,
+        dashed: bool,
+        rounded: bool,
+        bounds: BoundingBox,
+    },
+    StepBadge {
+        x: f32,
+        y: f32,
+        number: u32,
+        color: [u8; 3],
+        radius: f32,
         bounds: BoundingBox,
     },
     Text {
@@ -227,13 +262,38 @@ impl DrawableItem {
         width: f32,
         is_highlighter: bool,
     ) -> Self {
-        let pad = width * 1.8 + 8.0;
+        let pad = width * 1.9 + 8.0;
         let bounds = BoundingBox::from_points(&points, pad);
         Self::Freehand {
             points,
             color,
             width,
             is_highlighter,
+            bounds,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_shape_styled(
+        kind: ShapeKind,
+        start: (f32, f32),
+        end: (f32, f32),
+        color: [u8; 3],
+        width: f32,
+        filled: bool,
+        dashed: bool,
+        rounded: bool,
+    ) -> Self {
+        let bounds = shape_exact_bounds(kind, start, end, width);
+        Self::Shape {
+            kind,
+            start,
+            end,
+            color,
+            width,
+            filled,
+            dashed,
+            rounded,
             bounds,
         }
     }
@@ -245,18 +305,18 @@ impl DrawableItem {
         color: [u8; 3],
         width: f32,
     ) -> Self {
-        let head_pad = if matches!(kind, ShapeKind::Arrow) {
-            (width * 4.5 + 18.0).max(26.0)
-        } else {
-            width * 1.5 + 8.0
-        };
-        let bounds = BoundingBox::from_rect(start.0, start.1, end.0, end.1, head_pad);
-        Self::Shape {
-            kind,
-            start,
-            end,
+        Self::new_shape_styled(kind, start, end, color, width, false, false, true)
+    }
+
+    pub fn new_step_badge(x: f32, y: f32, number: u32, color: [u8; 3], radius: f32) -> Self {
+        let r = radius.clamp(12.0, 38.0);
+        let bounds = BoundingBox::from_rect(x - r, y - r, x + r, y + r, 6.0);
+        Self::StepBadge {
+            x,
+            y,
+            number,
             color,
-            width,
+            radius: r,
             bounds,
         }
     }
@@ -285,6 +345,7 @@ impl DrawableItem {
         match self {
             Self::Freehand { bounds, .. }
             | Self::Shape { bounds, .. }
+            | Self::StepBadge { bounds, .. }
             | Self::Text { bounds, .. } => *bounds,
         }
     }
@@ -343,6 +404,8 @@ pub enum HistoryAction {
 pub struct AppState {
     pub tool: Tool,
     pub active_shape: ShapeKind,
+    pub shape_style: ShapeStyle,
+    pub step_counter: u32,
     pub color_index: usize,
     pub color: [u8; 3],
     pub pen_width: f32,
@@ -368,6 +431,8 @@ impl AppState {
         Self {
             tool: Tool::Cursor,
             active_shape: ShapeKind::Arrow,
+            shape_style: ShapeStyle::default(),
+            step_counter: 1,
             color_index: 0,
             color: PALETTE_COLORS[0], // Coral Red stands out on both light & dark UIs
             pen_width: PRESET_WIDTHS[1],
@@ -391,6 +456,10 @@ impl AppState {
         }
     }
 
+    pub fn step_badge_radius(&self, dpi_scale: f32) -> f32 {
+        (13.0 + self.pen_width * 0.45).clamp(14.0, 28.0) * dpi_scale.max(1.0)
+    }
+
     pub fn text_font_size(&self, dpi_scale: f32) -> f32 {
         (16.0 + self.pen_width * 1.45).clamp(16.0, 72.0) * dpi_scale.max(1.0)
     }
@@ -410,6 +479,20 @@ impl AppState {
     pub fn adjust_brush_width_by_wheel(&mut self, steps: f32) {
         let factor = 1.15f32.powf(steps);
         self.set_brush_width(self.pen_width * factor);
+    }
+
+    pub fn place_step_badge(&mut self, x: f32, y: f32, dpi_scale: f32) -> BoundingBox {
+        let num = self.step_counter;
+        let radius = self.step_badge_radius(dpi_scale);
+        let item = DrawableItem::new_step_badge(x, y, num, self.color, radius);
+        let bb = item.bounds();
+        self.step_counter = self.step_counter.saturating_add(1);
+        self.push_item(item);
+        bb
+    }
+
+    pub fn reset_step_counter(&mut self) {
+        self.step_counter = 1;
     }
 
     pub fn push_item(&mut self, item: DrawableItem) {
@@ -459,6 +542,7 @@ impl AppState {
         let prev = std::mem::take(&mut self.items);
         self.undo_stack.push(HistoryAction::Clear(prev));
         self.redo_stack.clear();
+        self.step_counter = 1;
         true
     }
 
@@ -475,11 +559,13 @@ impl AppState {
             return false;
         };
         match &action {
-            HistoryAction::Add(_) => {
+            HistoryAction::Add(item) => {
                 self.items.pop();
+                if let DrawableItem::StepBadge { number, .. } = item {
+                    self.step_counter = (*number).max(1);
+                }
             }
             HistoryAction::EraseBatch(batch) => {
-                // Reverse the sequential removal order to restore exact indices.
                 for (idx, item) in batch.iter().rev() {
                     let insert_at = (*idx).min(self.items.len());
                     self.items.insert(insert_at, item.clone());
@@ -487,6 +573,17 @@ impl AppState {
             }
             HistoryAction::Clear(prev) => {
                 self.items = prev.clone();
+                // Restore step counter past highest badge present.
+                let max_num = self
+                    .items
+                    .iter()
+                    .filter_map(|it| match it {
+                        DrawableItem::StepBadge { number, .. } => Some(*number),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                self.step_counter = max_num + 1;
             }
         }
         self.redo_stack.push(action);
@@ -500,6 +597,9 @@ impl AppState {
         match &action {
             HistoryAction::Add(item) => {
                 self.items.push(item.clone());
+                if let DrawableItem::StepBadge { number, .. } = item {
+                    self.step_counter = (*number).saturating_add(1);
+                }
             }
             HistoryAction::EraseBatch(batch) => {
                 for (idx, _) in batch {
@@ -510,6 +610,7 @@ impl AppState {
             }
             HistoryAction::Clear(_) => {
                 self.items.clear();
+                self.step_counter = 1;
             }
         }
         self.undo_stack.push(action);

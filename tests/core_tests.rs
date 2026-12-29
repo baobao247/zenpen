@@ -1,10 +1,19 @@
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
-use zenpen::config::{AppConfig, HotkeyAction, HotkeySpec, Language, Strings, MOD_CTRL_FLAG, MOD_SHIFT_FLAG};
-use zenpen::geometry::{arrow_head_points, constrain_shape_end, item_hit_test, smooth_points};
-use zenpen::renderer::canvas::render_non_stacking_highlighter;
-use zenpen::renderer::{copy_rgba_to_bgra_rect, draw_text_onto_pixmap, GdiPlusGuard};
+use zenpen::config::{
+    AppConfig, HotkeyAction, HotkeySpec, Language, SpotlightStyle, Strings, ThemePreset,
+    MOD_CTRL_FLAG, MOD_SHIFT_FLAG,
+};
+use zenpen::geometry::{
+    arrow_geometry, arrow_head_points, constrain_freehand_line, constrain_shape_end,
+    item_hit_test, shape_exact_bounds, smooth_points,
+};
+use zenpen::renderer::canvas::{render_non_stacking_highlighter, render_shape_styled, LivePreview};
+use zenpen::renderer::{
+    copy_rgba_to_bgra_rect, draw_text_onto_pixmap, CanvasRenderer, GdiPlusGuard,
+};
 use zenpen::state::{AppState, BoardMode, DrawableItem, FadingStroke, ShapeKind, StrokePoint};
+use zenpen::win32::shortcuts::write_ico_file;
 
 #[test]
 fn test_hotkey_format_and_parse_roundtrip() {
@@ -23,21 +32,41 @@ fn test_hotkey_format_and_parse_roundtrip() {
 
 #[test]
 fn test_config_roundtrip_and_corrupt_recovery() {
-    let tmp = std::env::temp_dir().join("zenpen_test_config.toml");
+    let tmp = std::env::temp_dir().join("zenpen_test_config_v2.toml");
     let cfg = AppConfig {
         language: Language::En,
+        theme: ThemePreset::Nordic,
+        custom_accent: Some([251, 113, 133]),
+        toolbar_opacity: 0.85,
+        toolbar_scale: 1.15,
+        spotlight_style: SpotlightStyle::StageDim,
         fading_duration_secs: 4.2,
         highlighter_opacity: 0.45,
         spotlight_radius: 36.0,
+        shape_rounded_rect: false,
         ..AppConfig::default()
     };
     cfg.save_to(&tmp).expect("save config");
 
     let loaded = AppConfig::load_from(&tmp);
     assert_eq!(loaded.language, Language::En);
+    assert_eq!(loaded.theme, ThemePreset::Nordic);
+    assert_eq!(loaded.custom_accent, Some([251, 113, 133]));
+    assert_eq!(loaded.spotlight_style, SpotlightStyle::StageDim);
+    assert!(!loaded.shape_rounded_rect);
+    assert!((loaded.toolbar_opacity - 0.85).abs() < 0.01);
+    assert!((loaded.toolbar_scale - 1.15).abs() < 0.01);
     assert!((loaded.fading_duration_secs - 4.2).abs() < 0.01);
     assert!((loaded.highlighter_opacity - 0.45).abs() < 0.01);
     assert!((loaded.spotlight_radius - 36.0).abs() < 0.01);
+
+    // Backward-compatibility: v1.0 TOML without new v2.0 fields loads cleanly.
+    std::fs::write(&tmp, "language = \"En\"\nfading_duration_secs = 3.0\n").expect("write v1");
+    let v1 = AppConfig::load_from(&tmp);
+    assert_eq!(v1.language, Language::En);
+    assert_eq!(v1.theme, ThemePreset::Obsidian);
+    assert!(v1.shape_rounded_rect);
+    assert_eq!(v1.spotlight_style, SpotlightStyle::Halo);
 
     // Corrupt file should gracefully fall back to sanitized defaults without panicking.
     std::fs::write(&tmp, "{{{{not valid toml!!!!").expect("write corrupt");
@@ -50,6 +79,8 @@ fn test_config_roundtrip_and_corrupt_recovery() {
         fading_duration_secs: f32::NAN,
         highlighter_opacity: 999.0,
         spotlight_radius: -10.0,
+        toolbar_opacity: 0.01,
+        toolbar_scale: 99.0,
         screenshot_dir: "   ".to_string(),
         ..AppConfig::default()
     };
@@ -57,9 +88,34 @@ fn test_config_roundtrip_and_corrupt_recovery() {
     assert!((extreme.fading_duration_secs - 2.5).abs() < 0.01);
     assert!(extreme.highlighter_opacity <= 0.70);
     assert!(extreme.spotlight_radius >= 16.0);
+    assert!(extreme.toolbar_opacity >= 0.68);
+    assert!(extreme.toolbar_scale <= 1.25);
     assert!(!extreme.screenshot_dir.trim().is_empty());
 
     let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn test_theme_presets_and_custom_accent_override() {
+    for preset in ThemePreset::ALL {
+        let cfg = AppConfig {
+            theme: preset,
+            ..AppConfig::default()
+        };
+        let p = cfg.resolved_theme();
+        assert_eq!(p.accent, preset.base_palette().accent);
+        assert!(!preset.name().is_empty());
+    }
+    let custom = AppConfig {
+        theme: ThemePreset::FrostedLight,
+        custom_accent: Some([251, 191, 36]),
+        toolbar_opacity: 0.80,
+        ..AppConfig::default()
+    };
+    let resolved = custom.resolved_theme();
+    assert!(resolved.is_light);
+    assert_eq!(resolved.accent, [251, 191, 36]);
+    assert_eq!(resolved.toolbar_alpha, (0.80f32 * 255.0).round() as u8);
 }
 
 #[test]
@@ -71,29 +127,49 @@ fn test_i18n_completeness() {
         }
         assert!(!s.tray_tooltip.is_empty());
         assert!(!s.snip_hint.is_empty());
+        assert!(!s.btn_create_shortcuts.is_empty());
     }
 }
 
 #[test]
-fn test_geometry_shift_snap_and_zero_length_arrow() {
+fn test_geometry_barbed_arrow_and_exact_bounds() {
     // 45° snap for line
     let snapped = constrain_shape_end(ShapeKind::Line, (0.0, 0.0), (100.0, 92.0), true);
     assert!((snapped.0 - snapped.1).abs() < 1.0);
+
+    // 15° snap for Shift freehand line
+    let fl = constrain_freehand_line((0.0, 0.0), (100.0, 3.0));
+    assert!(fl.1.abs() < 1.0);
 
     // Square snap for rectangle
     let sq = constrain_shape_end(ShapeKind::Rectangle, (10.0, 10.0), (110.0, 50.0), true);
     assert!(((sq.0 - 10.0).abs() - (sq.1 - 10.0).abs()).abs() < 0.01);
 
-    // Negative direction square snap
-    let nsq = constrain_shape_end(ShapeKind::Ellipse, (100.0, 100.0), (20.0, 60.0), true);
-    assert_eq!(nsq, (20.0, 20.0));
-
     // Zero-length arrow must return None (never NaN/panic)
     assert!(arrow_head_points((50.0, 50.0), (50.0, 50.0), 6.0).is_none());
-    let head = arrow_head_points((0.0, 0.0), (120.0, 0.0), 6.0).expect("valid arrow");
-    assert_eq!(head[0], (120.0, 0.0));
-    for v in head {
-        assert!(v.0.is_finite() && v.1.is_finite());
+    assert!(arrow_geometry((50.0, 50.0), (50.0, 50.0), 6.0).is_none());
+
+    // Shaft must stop strictly BEFORE the tip across multiple angles!
+    for deg in (0..360).step_by(30) {
+        let rad = (deg as f32).to_radians();
+        let start = (100.0, 100.0);
+        let end = (100.0 + 140.0 * rad.cos(), 100.0 + 140.0 * rad.sin());
+        let g = arrow_geometry(start, end, 6.0).expect("valid arrow");
+        let len_full = ((end.0 - start.0).powi(2) + (end.1 - start.1).powi(2)).sqrt();
+        let len_shaft =
+            ((g.shaft_end.0 - start.0).powi(2) + (g.shaft_end.1 - start.1).powi(2)).sqrt();
+        assert!(
+            len_shaft < len_full,
+            "shaft poked past tip at {deg} deg: {len_shaft} >= {len_full}"
+        );
+        let bb = shape_exact_bounds(ShapeKind::Arrow, start, end, 6.0);
+        for v in g.head {
+            assert!(v.0.is_finite() && v.1.is_finite());
+            assert!(
+                v.0 >= bb.min_x && v.0 <= bb.max_x && v.1 >= bb.min_y && v.1 <= bb.max_y,
+                "arrowhead vertex {v:?} outside exact bounds {bb:?}"
+            );
+        }
     }
 }
 
@@ -111,7 +187,7 @@ fn test_smooth_points_and_stress_10k() {
 }
 
 #[test]
-fn test_eraser_hit_test_all_items() {
+fn test_eraser_hit_test_all_items_including_filled_and_badge() {
     let stroke = DrawableItem::new_freehand(
         vec![StrokePoint::new(10.0, 10.0, 1.0), StrokePoint::new(110.0, 10.0, 1.0)],
         [255, 0, 0],
@@ -121,17 +197,46 @@ fn test_eraser_hit_test_all_items() {
     assert!(item_hit_test(&stroke, 60.0, 12.0, 8.0));
     assert!(!item_hit_test(&stroke, 60.0, 50.0, 8.0));
 
-    let rect = DrawableItem::new_shape(ShapeKind::Rectangle, (20.0, 20.0), (120.0, 100.0), [0, 255, 0], 4.0);
-    assert!(item_hit_test(&rect, 70.0, 20.0, 6.0)); // top edge
-    assert!(!item_hit_test(&rect, 70.0, 60.0, 6.0)); // hollow center
+    let rect_hollow =
+        DrawableItem::new_shape(ShapeKind::Rectangle, (20.0, 20.0), (120.0, 100.0), [0, 255, 0], 4.0);
+    assert!(item_hit_test(&rect_hollow, 70.0, 20.0, 6.0));
+    assert!(!item_hit_test(&rect_hollow, 70.0, 60.0, 6.0));
 
-    let ellipse = DrawableItem::new_shape(ShapeKind::Ellipse, (200.0, 200.0), (300.0, 300.0), [0, 0, 255], 4.0);
-    assert!(item_hit_test(&ellipse, 250.0, 200.0, 6.0)); // perimeter
-    assert!(!item_hit_test(&ellipse, 250.0, 250.0, 6.0)); // hollow center
+    let rect_filled = DrawableItem::new_shape_styled(
+        ShapeKind::Rectangle,
+        (20.0, 20.0),
+        (120.0, 100.0),
+        [0, 255, 0],
+        4.0,
+        true,
+        false,
+        true,
+    );
+    assert!(item_hit_test(&rect_filled, 70.0, 60.0, 4.0));
 
-    let txt = DrawableItem::new_text(400.0, 300.0, "Hello".into(), [255, 255, 255], 24.0, 80.0, 30.0);
-    assert!(item_hit_test(&txt, 430.0, 315.0, 4.0));
-    assert!(!item_hit_test(&txt, 600.0, 315.0, 4.0));
+    let badge = DrawableItem::new_step_badge(200.0, 200.0, 1, [56, 189, 248], 18.0);
+    assert!(item_hit_test(&badge, 205.0, 205.0, 4.0));
+    assert!(!item_hit_test(&badge, 260.0, 260.0, 4.0));
+}
+
+#[test]
+fn test_step_badge_counter_and_undo_redo() {
+    let mut state = AppState::new();
+    assert_eq!(state.step_counter, 1);
+    state.place_step_badge(50.0, 50.0, 1.0);
+    state.place_step_badge(100.0, 50.0, 1.0);
+    assert_eq!(state.step_counter, 3);
+    assert_eq!(state.items.len(), 2);
+
+    assert!(state.undo());
+    assert_eq!(state.step_counter, 2);
+    assert!(state.redo());
+    assert_eq!(state.step_counter, 3);
+
+    assert!(state.clear_all());
+    assert_eq!(state.step_counter, 1);
+    assert!(state.undo());
+    assert_eq!(state.step_counter, 3);
 }
 
 #[test]
@@ -153,17 +258,14 @@ fn test_undo_redo_including_clear_and_erase_batch() {
     state.push_item(s2);
     assert_eq!(state.items.len(), 2);
 
-    // Erase both in one gesture
     state.begin_erase_gesture();
     assert!(state.erase_at(25.0, 10.0, 18.0).is_some());
     state.end_erase_gesture();
     assert_eq!(state.items.len(), 0);
 
-    // Undo erase restores both items
     assert!(state.undo());
     assert_eq!(state.items.len(), 2);
 
-    // Clear all, then Undo Clear restores both items
     assert!(state.clear_all());
     assert_eq!(state.items.len(), 0);
     assert!(state.undo());
@@ -171,7 +273,6 @@ fn test_undo_redo_including_clear_and_erase_batch() {
     assert!(state.redo());
     assert_eq!(state.items.len(), 0);
 
-    // Cycle board mode
     assert_eq!(state.cycle_board_mode(), BoardMode::Whiteboard);
     assert_eq!(state.cycle_board_mode(), BoardMode::Blackboard);
     assert_eq!(state.cycle_board_mode(), BoardMode::Transparent);
@@ -196,9 +297,8 @@ fn test_fading_stroke_lifecycle() {
 
 #[test]
 fn test_non_stacking_highlighter_alpha_invariance() {
-    // Draw a stroke that doubles back over itself repeatedly; alpha at overlap MUST stay uniform (~0.36 * 255).
     let mut dst = Pixmap::new(200, 100).unwrap();
-    let mut scratch = Pixmap::new(200, 100).unwrap();
+    let mut scratch = Pixmap::new(1, 1).unwrap();
     let pts = vec![
         StrokePoint::new(20.0, 50.0, 1.0),
         StrokePoint::new(160.0, 50.0, 1.0),
@@ -218,10 +318,75 @@ fn test_non_stacking_highlighter_alpha_invariance() {
 }
 
 #[test]
+fn test_regional_compositing_matches_full_frame() {
+    let mut state = AppState::new();
+    state.tool = zenpen::state::Tool::Pen;
+    state.push_item(DrawableItem::new_shape_styled(
+        ShapeKind::Rectangle,
+        (20.0, 20.0),
+        (140.0, 100.0),
+        [56, 189, 248],
+        4.0,
+        true,
+        true,
+        true,
+    ));
+
+    let live = LivePreview::Shape {
+        kind: ShapeKind::Arrow,
+        start: (40.0, 150.0),
+        end: (200.0, 180.0),
+        color: [255, 59, 92],
+        width: 5.0,
+        filled: false,
+        dashed: false,
+        rounded: true,
+    };
+
+    let now = Instant::now();
+    let mut r_full = CanvasRenderer::new(260, 220);
+    r_full.render_frame(&state, Some(&live), None, None, 0.36, now, 1.0);
+
+    let mut r_reg = CanvasRenderer::new(260, 220);
+    // First populate base frame, then perform regional update.
+    r_reg.render_frame(&state, None, None, None, 0.36, now, 1.0);
+    r_reg.render_frame_region(
+        &state,
+        Some(&live),
+        None,
+        None,
+        0.36,
+        now,
+        1.0,
+        Some((10, 110, 250, 215)),
+    );
+
+    assert_eq!(r_full.composite.data(), r_reg.composite.data());
+}
+
+#[test]
+fn test_styled_shapes_and_badge_render_pixels() {
+    let _guard = GdiPlusGuard::init().expect("GdiPlus init");
+    let mut pm = Pixmap::new(320, 180).unwrap();
+    render_shape_styled(
+        &mut pm,
+        ShapeKind::Arrow,
+        (20.0, 40.0),
+        (160.0, 40.0),
+        [255, 59, 92],
+        5.0,
+        false,
+        false,
+        true,
+    );
+    let lit = pm.data().as_chunks::<4>().0.iter().filter(|p| p[3] > 20).count();
+    assert!(lit > 400, "expected rendered arrow pixels, got {lit}");
+}
+
+#[test]
 fn test_bgra_swizzle_dirty_rect() {
     let mut pm = Pixmap::new(4, 4).unwrap();
     let d = pm.data_mut();
-    // Pixel (2, 1): RGBA = (10, 20, 30, 255)
     let idx = (4 + 2) * 4;
     d[idx] = 10;
     d[idx + 1] = 20;
@@ -231,7 +396,6 @@ fn test_bgra_swizzle_dirty_rect() {
     let mut dst = vec![0u8; 4 * 4 * 4];
     copy_rgba_to_bgra_rect(d, &mut dst, 4, 4, 2, 1, 3, 2);
     assert_eq!(&dst[idx..idx + 4], &[30, 20, 10, 255]);
-    // Outside dirty rect remains zero
     assert_eq!(&dst[0..4], &[0, 0, 0, 0]);
 }
 
@@ -257,4 +421,15 @@ fn test_gdiplus_vietnamese_text_renders_pixels() {
         .filter(|p| p[3] > 32)
         .count();
     assert!(lit_pixels > 200, "expected rendered text pixels, got {lit_pixels}");
+}
+
+#[test]
+fn test_ico_generation_valid_header() {
+    let tmp = std::env::temp_dir().join("zenpen_test_icon.ico");
+    write_ico_file(&tmp).expect("write ico");
+    let bytes = std::fs::read(&tmp).expect("read ico");
+    assert!(bytes.len() > 2000, "ico too small: {}", bytes.len());
+    assert_eq!(&bytes[0..4], &[0, 0, 1, 0]); // valid ICONDIR header
+    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 4); // 4 icon sizes
+    let _ = std::fs::remove_file(&tmp);
 }

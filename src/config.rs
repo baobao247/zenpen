@@ -7,6 +7,17 @@ pub const MOD_CTRL_FLAG: u32 = 0x0002;
 pub const MOD_SHIFT_FLAG: u32 = 0x0004;
 pub const MOD_NOREPEAT_FLAG: u32 = 0x4000;
 
+pub const ACCENT_PRESETS: [[u8; 3]; 8] = [
+    [56, 189, 248],  // Sky
+    [129, 140, 248], // Indigo
+    [251, 113, 133], // Rose
+    [52, 211, 153],  // Emerald
+    [251, 191, 36],  // Amber
+    [167, 139, 250], // Violet
+    [249, 115, 22],  // Coral
+    [45, 212, 191],  // Mint
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Language {
     #[default]
@@ -19,6 +30,116 @@ pub enum ToolbarOrientation {
     #[default]
     Vertical,
     Horizontal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemePreset {
+    #[default]
+    Obsidian,
+    Midnight,
+    FrostedLight,
+    Nordic,
+    WarmStudio,
+}
+
+impl ThemePreset {
+    pub const ALL: [ThemePreset; 5] = [
+        Self::Obsidian,
+        Self::Midnight,
+        Self::FrostedLight,
+        Self::Nordic,
+        Self::WarmStudio,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Obsidian => "Obsidian",
+            Self::Midnight => "Midnight",
+            Self::FrostedLight => "Light Glass",
+            Self::Nordic => "Nordic Slate",
+            Self::WarmStudio => "Warm Studio",
+        }
+    }
+
+    pub fn base_palette(self) -> ThemePalette {
+        match self {
+            Self::Obsidian => ThemePalette {
+                bg: [18, 21, 28],
+                surface: [28, 33, 44],
+                panel: [22, 26, 35],
+                text: [241, 245, 249],
+                muted: [130, 145, 168],
+                border: [255, 255, 255, 38],
+                accent: [56, 189, 248],
+                is_light: false,
+                toolbar_alpha: 238,
+            },
+            Self::Midnight => ThemePalette {
+                bg: [9, 11, 16],
+                surface: [18, 21, 30],
+                panel: [13, 16, 23],
+                text: [248, 250, 252],
+                muted: [120, 134, 156],
+                border: [255, 255, 255, 30],
+                accent: [129, 140, 248],
+                is_light: false,
+                toolbar_alpha: 244,
+            },
+            Self::FrostedLight => ThemePalette {
+                bg: [248, 250, 252],
+                surface: [232, 238, 246],
+                panel: [241, 245, 249],
+                text: [15, 23, 42],
+                muted: [94, 108, 130],
+                border: [15, 23, 42, 34],
+                accent: [2, 132, 199],
+                is_light: true,
+                toolbar_alpha: 236,
+            },
+            Self::Nordic => ThemePalette {
+                bg: [30, 37, 48],
+                surface: [41, 50, 65],
+                panel: [35, 43, 56],
+                text: [236, 242, 248],
+                muted: [144, 162, 186],
+                border: [216, 222, 233, 36],
+                accent: [136, 192, 208],
+                is_light: false,
+                toolbar_alpha: 238,
+            },
+            Self::WarmStudio => ThemePalette {
+                bg: [28, 25, 23],
+                surface: [42, 37, 34],
+                panel: [34, 30, 28],
+                text: [250, 245, 240],
+                muted: [168, 162, 158],
+                border: [255, 244, 229, 34],
+                accent: [245, 158, 11],
+                is_light: false,
+                toolbar_alpha: 238,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub bg: [u8; 3],
+    pub surface: [u8; 3],
+    pub panel: [u8; 3],
+    pub text: [u8; 3],
+    pub muted: [u8; 3],
+    pub border: [u8; 4],
+    pub accent: [u8; 3],
+    pub is_light: bool,
+    pub toolbar_alpha: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SpotlightStyle {
+    #[default]
+    Halo,
+    StageDim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,10 +406,17 @@ pub struct AppConfig {
     pub compact_mode: bool,
     pub toolbar_x: i32,
     pub toolbar_y: i32,
+    pub theme: ThemePreset,
+    pub custom_accent: Option<[u8; 3]>,
+    pub toolbar_opacity: f32,
+    pub toolbar_scale: f32,
+    pub spotlight_style: SpotlightStyle,
     pub fading_duration_secs: f32,
     pub highlighter_opacity: f32,
     pub spotlight_radius: f32,
     pub spotlight_color: [u8; 4],
+    pub shape_rounded_rect: bool,
+    pub launch_at_startup: bool,
     pub screenshot_dir: String,
     pub auto_copy_clipboard: bool,
     pub hotkeys: HotkeyMap,
@@ -302,10 +430,17 @@ impl Default for AppConfig {
             compact_mode: false,
             toolbar_x: 24,
             toolbar_y: 120,
+            theme: ThemePreset::Obsidian,
+            custom_accent: None,
+            toolbar_opacity: 0.93,
+            toolbar_scale: 1.0,
+            spotlight_style: SpotlightStyle::Halo,
             fading_duration_secs: 2.5,
             highlighter_opacity: 0.36,
             spotlight_radius: 28.0,
             spotlight_color: [250, 204, 21, 140],
+            shape_rounded_rect: true,
+            launch_at_startup: false,
             screenshot_dir: default_screenshot_dir().to_string_lossy().into_owned(),
             auto_copy_clipboard: true,
             hotkeys: HotkeyMap::default(),
@@ -330,9 +465,28 @@ impl AppConfig {
         }
         self.spotlight_radius = self.spotlight_radius.clamp(16.0, 64.0);
 
+        if !self.toolbar_opacity.is_finite() {
+            self.toolbar_opacity = 0.93;
+        }
+        self.toolbar_opacity = self.toolbar_opacity.clamp(0.68, 1.0);
+
+        if !self.toolbar_scale.is_finite() {
+            self.toolbar_scale = 1.0;
+        }
+        self.toolbar_scale = self.toolbar_scale.clamp(0.85, 1.25);
+
         if self.screenshot_dir.trim().is_empty() {
             self.screenshot_dir = default_screenshot_dir().to_string_lossy().into_owned();
         }
+    }
+
+    pub fn resolved_theme(&self) -> ThemePalette {
+        let mut p = self.theme.base_palette();
+        if let Some(acc) = self.custom_accent {
+            p.accent = acc;
+        }
+        p.toolbar_alpha = (self.toolbar_opacity.clamp(0.68, 1.0) * 255.0).round() as u8;
+        p
     }
 
     pub fn config_path() -> PathBuf {
@@ -389,15 +543,14 @@ pub struct Strings {
     pub tool_shape: &'static str,
     pub tool_text: &'static str,
     pub tool_fading: &'static str,
-    pub shape_arrow: &'static str,
-    pub shape_line: &'static str,
-    pub shape_rect: &'static str,
-    pub shape_ellipse: &'static str,
+    pub tool_step_stamp: &'static str,
+    pub shape_fill: &'static str,
+    pub shape_outline: &'static str,
+    pub shape_dashed: &'static str,
+    pub shape_solid: &'static str,
+    pub step_reset: &'static str,
     pub color_palette: &'static str,
     pub board_cycle: &'static str,
-    pub board_transparent: &'static str,
-    pub board_white: &'static str,
-    pub board_black: &'static str,
     pub spotlight: &'static str,
     pub undo: &'static str,
     pub redo: &'static str,
@@ -432,24 +585,47 @@ pub struct Strings {
     pub toast_whiteboard: &'static str,
     pub toast_blackboard: &'static str,
     pub toast_transparent: &'static str,
+    pub toast_spot_halo: &'static str,
+    pub toast_spot_stage: &'static str,
+    pub toast_shortcuts_ok: &'static str,
+    pub toast_shortcuts_err: &'static str,
+    pub toast_step_reset: &'static str,
     pub settings_title: &'static str,
-    pub settings_lang: &'static str,
-    pub settings_fading_sec: &'static str,
-    pub settings_hl_opacity: &'static str,
-    pub settings_spot_radius: &'static str,
-    pub settings_spot_color: &'static str,
-    pub settings_orient: &'static str,
-    pub settings_orient_vert: &'static str,
-    pub settings_orient_horiz: &'static str,
-    pub settings_auto_copy: &'static str,
-    pub settings_hotkeys: &'static str,
-    pub settings_press_key: &'static str,
-    pub settings_reset: &'static str,
-    pub settings_save: &'static str,
-    pub settings_close: &'static str,
-    pub settings_conflict: &'static str,
-    pub size_label: &'static str,
-    pub text_hint: &'static str,
+    pub tab_appearance: &'static str,
+    pub tab_tools: &'static str,
+    pub tab_hotkeys: &'static str,
+    pub tab_system: &'static str,
+    pub lbl_theme: &'static str,
+    pub lbl_accent: &'static str,
+    pub lbl_accent_auto: &'static str,
+    pub lbl_toolbar_opacity: &'static str,
+    pub lbl_toolbar_scale: &'static str,
+    pub scale_sm: &'static str,
+    pub scale_md: &'static str,
+    pub scale_lg: &'static str,
+    pub lbl_orientation: &'static str,
+    pub orient_vert: &'static str,
+    pub orient_horiz: &'static str,
+    pub lbl_language: &'static str,
+    pub lbl_spot_style: &'static str,
+    pub spot_halo: &'static str,
+    pub spot_stage: &'static str,
+    pub lbl_spot_radius: &'static str,
+    pub lbl_spot_color: &'static str,
+    pub lbl_fading_sec: &'static str,
+    pub lbl_hl_opacity: &'static str,
+    pub lbl_rounded_rect: &'static str,
+    pub lbl_hotkeys_hint: &'static str,
+    pub lbl_press_key: &'static str,
+    pub lbl_reset_hotkeys: &'static str,
+    pub lbl_conflict: &'static str,
+    pub lbl_auto_copy: &'static str,
+    pub lbl_startup: &'static str,
+    pub lbl_shortcuts: &'static str,
+    pub btn_create_shortcuts: &'static str,
+    pub lbl_shots_dir: &'static str,
+    pub btn_open_folder: &'static str,
+    pub quick_colors_hint: &'static str,
     pub snip_hint: &'static str,
 }
 
@@ -465,16 +641,15 @@ impl Strings {
                 tool_shape: "Hình & Mũi tên",
                 tool_text: "Gõ chữ",
                 tool_fading: "Bút laser tự mờ",
-                shape_arrow: "Mũi tên",
-                shape_line: "Đường thẳng",
-                shape_rect: "Hình chữ nhật",
-                shape_ellipse: "Hình tròn / Ellipse",
-                color_palette: "Màu & cỡ nét",
+                tool_step_stamp: "Đánh số bước 1-2-3",
+                shape_fill: "Phủ",
+                shape_outline: "Viền",
+                shape_dashed: "Đứt",
+                shape_solid: "Liền",
+                step_reset: "Đặt 1",
+                color_palette: "Màu, cỡ nét & hình",
                 board_cycle: "Đổi nền Bảng",
-                board_transparent: "Trong suốt",
-                board_white: "Bảng trắng",
-                board_black: "Bảng đen",
-                spotlight: "Vòng sáng chuột",
+                spotlight: "Vòng sáng (Chuột phải đổi kiểu)",
                 undo: "Hoàn tác",
                 redo: "Làm lại",
                 hide_ink: "Ẩn / Hiện mực",
@@ -494,38 +669,61 @@ impl Strings {
                 tray_hide_ink: "Ẩn mực tạm thời",
                 tray_show_ink: "Hiện lại mực",
                 tray_clear: "Xóa sạch nét vẽ",
-                tray_settings: "Cài đặt & Phím tắt...",
+                tray_settings: "Cài đặt & Cá nhân hóa...",
                 tray_lang_vi: "Ngôn ngữ: Tiếng Việt",
                 tray_lang_en: "Language: English",
                 tray_open_screenshots: "Mở thư mục ảnh chụp",
                 tray_exit: "Thoát ZenPen",
                 toast_saved_copied: "Đã lưu PNG & sao chép ảnh!",
                 toast_saved_only: "Đã lưu ảnh chụp màn hình!",
-                toast_cleared: "Đã xóa màn hình (Ctrl+Z để khôi phục)",
+                toast_cleared: "Đã xóa màn hình (Ctrl+Z khôi phục)",
                 toast_ghost_on: "Ghost Mode: đã ẩn thanh công cụ",
                 toast_ink_hidden: "Đã ẩn mực tạm thời",
                 toast_ink_shown: "Đã hiện lại mực",
                 toast_whiteboard: "Bảng trắng",
                 toast_blackboard: "Bảng đen",
                 toast_transparent: "Nền trong suốt",
-                settings_title: "Cài đặt ZenPen",
-                settings_lang: "Ngôn ngữ:",
-                settings_fading_sec: "Thời gian tự mờ (giây):",
-                settings_hl_opacity: "Độ đậm dạ quang (%):",
-                settings_spot_radius: "Bán kính vòng sáng (px):",
-                settings_spot_color: "Màu vòng sáng:",
-                settings_orient: "Hướng thanh:",
-                settings_orient_vert: "Dọc",
-                settings_orient_horiz: "Ngang",
-                settings_auto_copy: "Tự sao chép ảnh chụp vào Clipboard",
-                settings_hotkeys: "Phím tắt toàn cục (nhấp để đổi):",
-                settings_press_key: "Nhấn tổ hợp...",
-                settings_reset: "Mặc định",
-                settings_save: "Lưu",
-                settings_close: "Đóng",
-                settings_conflict: "(!) trùng phím",
-                size_label: "Cỡ nét",
-                text_hint: "Enter để xong • Esc hủy",
+                toast_spot_halo: "Vòng sáng Halo (60fps VSync)",
+                toast_spot_stage: "Màn tập trung Stage Dim",
+                toast_shortcuts_ok: "Đã tạo shortcut Desktop & Start Menu!",
+                toast_shortcuts_err: "Không thể tạo shortcut",
+                toast_step_reset: "Đã đặt lại số bước về 1",
+                settings_title: "ZenPen — Cài đặt & Cá nhân hóa",
+                tab_appearance: "Giao diện",
+                tab_tools: "Công cụ",
+                tab_hotkeys: "Phím tắt",
+                tab_system: "Hệ thống",
+                lbl_theme: "Chủ đề (Theme)",
+                lbl_accent: "Màu nhấn cá nhân hóa",
+                lbl_accent_auto: "Mặc định",
+                lbl_toolbar_opacity: "Độ mờ thanh công cụ",
+                lbl_toolbar_scale: "Kích thước thanh công cụ",
+                scale_sm: "Nhỏ 90%",
+                scale_md: "Vừa 100%",
+                scale_lg: "Lớn 115%",
+                lbl_orientation: "Hướng thanh",
+                orient_vert: "Dọc",
+                orient_horiz: "Ngang",
+                lbl_language: "Ngôn ngữ",
+                lbl_spot_style: "Kiểu vòng sáng chuột",
+                spot_halo: "Vòng sáng Halo",
+                spot_stage: "Màn tập trung",
+                lbl_spot_radius: "Bán kính vòng sáng",
+                lbl_spot_color: "Màu vòng sáng",
+                lbl_fading_sec: "Thời gian laser tự mờ",
+                lbl_hl_opacity: "Độ đậm dạ quang",
+                lbl_rounded_rect: "Bo góc mềm cho hình chữ nhật",
+                lbl_hotkeys_hint: "Nhấp phím tắt để đổi • Esc hủy ghi",
+                lbl_press_key: "Nhấn phím...",
+                lbl_reset_hotkeys: "Khôi phục mặc định",
+                lbl_conflict: "trùng",
+                lbl_auto_copy: "Tự sao chép ảnh chụp vào Clipboard",
+                lbl_startup: "Khởi động cùng Windows",
+                lbl_shortcuts: "Lối tắt truy cập nhanh",
+                btn_create_shortcuts: "Tạo shortcut Desktop & Start Menu",
+                lbl_shots_dir: "Thư mục lưu ảnh chụp",
+                btn_open_folder: "Mở thư mục",
+                quick_colors_hint: "Mẹo: Alt+1..6 đổi nhanh 6 màu đầu",
                 snip_hint: "Kéo chọn vùng • Enter toàn màn hình • Esc hủy",
             },
             Language::En => Self {
@@ -537,16 +735,15 @@ impl Strings {
                 tool_shape: "Shapes & Arrows",
                 tool_text: "Text Tool",
                 tool_fading: "Fading Laser Ink",
-                shape_arrow: "Arrow",
-                shape_line: "Line",
-                shape_rect: "Rectangle",
-                shape_ellipse: "Ellipse / Circle",
-                color_palette: "Colors & Brush Size",
+                tool_step_stamp: "Step Number 1-2-3",
+                shape_fill: "Fill",
+                shape_outline: "Line",
+                shape_dashed: "Dash",
+                shape_solid: "Solid",
+                step_reset: "Reset 1",
+                color_palette: "Colors, Size & Shapes",
                 board_cycle: "Cycle Board Mode",
-                board_transparent: "Transparent",
-                board_white: "Whiteboard",
-                board_black: "Blackboard",
-                spotlight: "Cursor Spotlight",
+                spotlight: "Spotlight (Right-click style)",
                 undo: "Undo",
                 redo: "Redo",
                 hide_ink: "Hide / Show Ink",
@@ -566,7 +763,7 @@ impl Strings {
                 tray_hide_ink: "Hide Ink",
                 tray_show_ink: "Show Ink",
                 tray_clear: "Clear All Ink",
-                tray_settings: "Settings & Hotkeys...",
+                tray_settings: "Settings & Themes...",
                 tray_lang_vi: "Ngôn ngữ: Tiếng Việt",
                 tray_lang_en: "Language: English",
                 tray_open_screenshots: "Open Screenshots Folder",
@@ -580,24 +777,47 @@ impl Strings {
                 toast_whiteboard: "Whiteboard",
                 toast_blackboard: "Blackboard",
                 toast_transparent: "Transparent overlay",
-                settings_title: "ZenPen Settings",
-                settings_lang: "Language:",
-                settings_fading_sec: "Fading ink duration (s):",
-                settings_hl_opacity: "Highlighter opacity (%):",
-                settings_spot_radius: "Spotlight radius (px):",
-                settings_spot_color: "Spotlight color:",
-                settings_orient: "Orientation:",
-                settings_orient_vert: "Vertical",
-                settings_orient_horiz: "Horizontal",
-                settings_auto_copy: "Auto-copy screenshot to Clipboard",
-                settings_hotkeys: "Global hotkeys (click to rebind):",
-                settings_press_key: "Press keys...",
-                settings_reset: "Reset",
-                settings_save: "Save",
-                settings_close: "Close",
-                settings_conflict: "(!) conflict",
-                size_label: "Size",
-                text_hint: "Enter to commit • Esc cancel",
+                toast_spot_halo: "Spotlight Halo (60fps VSync)",
+                toast_spot_stage: "Focus Stage Dim",
+                toast_shortcuts_ok: "Created Desktop & Start Menu shortcuts!",
+                toast_shortcuts_err: "Failed to create shortcuts",
+                toast_step_reset: "Step counter reset to 1",
+                settings_title: "ZenPen — Settings & Personalization",
+                tab_appearance: "Appearance",
+                tab_tools: "Tools",
+                tab_hotkeys: "Hotkeys",
+                tab_system: "System",
+                lbl_theme: "Theme",
+                lbl_accent: "Custom Accent Color",
+                lbl_accent_auto: "Auto",
+                lbl_toolbar_opacity: "Toolbar Opacity",
+                lbl_toolbar_scale: "Toolbar Scale",
+                scale_sm: "Small 90%",
+                scale_md: "Default 100%",
+                scale_lg: "Large 115%",
+                lbl_orientation: "Orientation",
+                orient_vert: "Vertical",
+                orient_horiz: "Horizontal",
+                lbl_language: "Language",
+                lbl_spot_style: "Spotlight Style",
+                spot_halo: "Halo Ring",
+                spot_stage: "Stage Dim",
+                lbl_spot_radius: "Spotlight Radius",
+                lbl_spot_color: "Spotlight Color",
+                lbl_fading_sec: "Laser Fade Duration",
+                lbl_hl_opacity: "Highlighter Opacity",
+                lbl_rounded_rect: "Rounded corners on rectangles",
+                lbl_hotkeys_hint: "Click a shortcut to rebind • Esc cancels",
+                lbl_press_key: "Press keys...",
+                lbl_reset_hotkeys: "Reset Defaults",
+                lbl_conflict: "conflict",
+                lbl_auto_copy: "Auto-copy screenshot to Clipboard",
+                lbl_startup: "Launch ZenPen at Windows startup",
+                lbl_shortcuts: "Quick Access Shortcuts",
+                btn_create_shortcuts: "Create Desktop & Start Menu Shortcuts",
+                lbl_shots_dir: "Screenshot Directory",
+                btn_open_folder: "Open Folder",
+                quick_colors_hint: "Tip: Alt+1..6 switches top 6 colors",
                 snip_hint: "Drag region • Enter full screen • Esc cancel",
             },
         }

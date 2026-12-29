@@ -1,6 +1,9 @@
-use crate::config::{HotkeyAction, HotkeyMap, MOD_NOREPEAT_FLAG};
+use crate::config::{HotkeyAction, HotkeyMap, MOD_ALT_FLAG, MOD_NOREPEAT_FLAG};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+
+pub const QUICK_COLOR_BASE_ID: i32 = 101;
+pub const QUICK_COLOR_COUNT: usize = 6;
 
 #[derive(Default)]
 pub struct HotkeyManager {
@@ -30,6 +33,18 @@ impl HotkeyManager {
                 self.conflicts.push(action);
             }
         }
+        // Quick color hotkeys: Alt+1..6 (non-fatal if reserved by another app).
+        for i in 0..QUICK_COLOR_COUNT {
+            let vk = (b'1' + i as u8) as u32;
+            unsafe {
+                RegisterHotKey(
+                    hwnd,
+                    QUICK_COLOR_BASE_ID + i as i32,
+                    MOD_ALT_FLAG | MOD_NOREPEAT_FLAG,
+                    vk,
+                );
+            }
+        }
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -37,6 +52,11 @@ impl HotkeyManager {
         for action in HotkeyAction::ALL {
             unsafe {
                 UnregisterHotKey(hwnd, action as i32);
+            }
+        }
+        for i in 0..QUICK_COLOR_COUNT {
+            unsafe {
+                UnregisterHotKey(hwnd, QUICK_COLOR_BASE_ID + i as i32);
             }
         }
     }

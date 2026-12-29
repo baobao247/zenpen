@@ -1,12 +1,12 @@
-use crate::geometry::{arrow_head_points, filter_points};
-use crate::renderer::text::draw_text_onto_pixmap;
+use crate::geometry::{arrow_geometry, filter_points};
+use crate::renderer::text::{draw_text_onto_pixmap, draw_text_onto_pixmap_styled, measure_text_styled};
 use crate::state::{
     AppState, BoardMode, BoundingBox, DrawableItem, FadingStroke, ShapeKind, StrokePoint,
 };
 use std::time::Instant;
 use tiny_skia::{
     BlendMode, Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapPaint,
-    Rect, Stroke, Transform,
+    Rect, Stroke, StrokeDash, Transform,
 };
 
 #[derive(Debug, Clone)]
@@ -24,6 +24,9 @@ pub enum LivePreview {
         end: (f32, f32),
         color: [u8; 3],
         width: f32,
+        filled: bool,
+        dashed: bool,
+        rounded: bool,
     },
 }
 
@@ -42,11 +45,13 @@ pub struct CanvasToast {
     pub expires_at: Instant,
 }
 
+/// High-efficiency two-layer CPU SIMD canvas renderer.
+/// Eliminates the permanent 9+ MB full-screen scratch buffer by allocating compact tight-bbox
+/// scratch pixmaps only while rasterizing non-stacking highlighter strokes.
 pub struct CanvasRenderer {
     pub width: u32,
     pub height: u32,
     pub static_layer: Pixmap,
-    pub scratch: Pixmap,
     pub composite: Pixmap,
     pub static_dirty: bool,
 }
@@ -59,7 +64,6 @@ impl CanvasRenderer {
             width: w,
             height: h,
             static_layer: Pixmap::new(w, h).expect("allocate static_layer"),
-            scratch: Pixmap::new(w, h).expect("allocate scratch"),
             composite: Pixmap::new(w, h).expect("allocate composite"),
             static_dirty: true,
         }
@@ -82,18 +86,154 @@ impl CanvasRenderer {
         self.static_layer.fill(Color::TRANSPARENT);
         if !state.ink_hidden {
             for item in &state.items {
-                render_item(
-                    &mut self.static_layer,
-                    &mut self.scratch,
-                    item,
-                    highlighter_opacity,
-                );
+                render_item(&mut self.static_layer, item, highlighter_opacity);
             }
         }
         self.static_dirty = false;
     }
 
-    /// Renders full composite frame (backdrop + static annotations + fading ink + live stroke + optional brush ring / toast).
+    fn backdrop_rgba(state: &AppState) -> [u8; 4] {
+        match state.board_mode {
+            BoardMode::Whiteboard => [248, 250, 252, 255],
+            BoardMode::Blackboard => [17, 20, 27, 255],
+            BoardMode::Transparent => {
+                if state.tool.is_click_through() {
+                    [0, 0, 0, 0]
+                } else {
+                    [0, 0, 0, 1] // invisible 1/255 alpha so Win32 intercepts 100% of clicks
+                }
+            }
+        }
+    }
+
+    /// Renders either the full frame or ONLY a dirty rectangle `(x0, y0, x1, y1)`.
+    /// Regional updates cut per-mouse-move frame time dramatically on HiDPI screens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_region(
+        &mut self,
+        state: &AppState,
+        live: Option<&LivePreview>,
+        brush_ring: Option<&BrushRing>,
+        toast: Option<&CanvasToast>,
+        highlighter_opacity: f32,
+        now: Instant,
+        dpi_scale: f32,
+        dirty_clip: Option<(i32, i32, i32, i32)>,
+    ) {
+        if self.static_dirty {
+            self.rebuild_static(state, highlighter_opacity);
+        }
+
+        let backdrop = Self::backdrop_rgba(state);
+        let can_use_region = dirty_clip.is_some()
+            && state.fading_strokes.is_empty()
+            && brush_ring.is_none()
+            && toast.is_none();
+
+        if let (true, Some((rx0, ry0, rx1, ry1))) = (can_use_region, dirty_clip) {
+            let w = self.width as usize;
+            let x0 = rx0.clamp(0, self.width as i32) as usize;
+            let y0 = ry0.clamp(0, self.height as i32) as usize;
+            let x1 = rx1.clamp(0, self.width as i32) as usize;
+            let y1 = ry1.clamp(0, self.height as i32) as usize;
+
+            if x1 > x0 && y1 > y0 {
+                // Fast row-slice composite of backdrop + static_layer ONLY inside dirty rect.
+                let s_data = self.static_layer.data();
+                let d_data = self.composite.data_mut();
+                let bg_r = backdrop[0] as u32;
+                let bg_g = backdrop[1] as u32;
+                let bg_b = backdrop[2] as u32;
+                let bg_a = backdrop[3] as u32;
+                let bg_pre_r = (bg_r * bg_a + 127) / 255;
+                let bg_pre_g = (bg_g * bg_a + 127) / 255;
+                let bg_pre_b = (bg_b * bg_a + 127) / 255;
+
+                for y in y0..y1 {
+                    let start = (y * w + x0) * 4;
+                    let end = (y * w + x1) * 4;
+                    let s_row = &s_data[start..end];
+                    let d_row = &mut d_data[start..end];
+                    for (s, d) in s_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(d_row.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        let sa = s[3] as u32;
+                        if sa == 0 {
+                            d[0] = bg_pre_r as u8;
+                            d[1] = bg_pre_g as u8;
+                            d[2] = bg_pre_b as u8;
+                            d[3] = bg_a as u8;
+                        } else if sa == 255 || bg_a <= 1 {
+                            d[0] = s[0];
+                            d[1] = s[1];
+                            d[2] = s[2];
+                            d[3] = s[3];
+                        } else {
+                            let inv = 255 - sa;
+                            d[0] = (s[0] as u32 + (bg_pre_r * inv + 127) / 255).min(255) as u8;
+                            d[1] = (s[1] as u32 + (bg_pre_g * inv + 127) / 255).min(255) as u8;
+                            d[2] = (s[2] as u32 + (bg_pre_b * inv + 127) / 255).min(255) as u8;
+                            d[3] = (sa + (bg_a * inv + 127) / 255).min(255) as u8;
+                        }
+                    }
+                }
+
+                // Draw live preview on top of the updated dirty region.
+                if let Some(preview) = live {
+                    self.draw_live_preview(preview, highlighter_opacity, now);
+                }
+                return;
+            }
+        }
+
+        // Full-frame path.
+        self.composite.fill(Color::from_rgba8(
+            backdrop[0],
+            backdrop[1],
+            backdrop[2],
+            backdrop[3],
+        ));
+        let blit = PixmapPaint {
+            opacity: 1.0,
+            blend_mode: BlendMode::SourceOver,
+            quality: tiny_skia::FilterQuality::Nearest,
+        };
+        self.composite.draw_pixmap(
+            0,
+            0,
+            self.static_layer.as_ref(),
+            &blit,
+            Transform::identity(),
+            None,
+        );
+
+        for stroke in &state.fading_strokes {
+            let alpha = stroke.alpha_at(now);
+            if alpha > 0.005 {
+                render_fading_stroke(&mut self.composite, stroke, alpha);
+            }
+        }
+
+        if let Some(preview) = live {
+            self.draw_live_preview(preview, highlighter_opacity, now);
+        }
+
+        if let Some(ring) = brush_ring {
+            if now < ring.expires_at {
+                render_brush_ring(&mut self.composite, ring, dpi_scale);
+            }
+        }
+
+        if let Some(t) = toast {
+            if now < t.expires_at {
+                render_toast_pill(&mut self.composite, &t.text, dpi_scale);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
@@ -105,101 +245,69 @@ impl CanvasRenderer {
         now: Instant,
         dpi_scale: f32,
     ) {
-        if self.static_dirty {
-            self.rebuild_static(state, highlighter_opacity);
-        }
+        self.render_frame_region(
+            state,
+            live,
+            brush_ring,
+            toast,
+            highlighter_opacity,
+            now,
+            dpi_scale,
+            None,
+        );
+    }
 
-        // 1. Backdrop (alpha = 1/255 in transparent drawing mode so Win32 captures 100% of clicks!).
-        let backdrop = match state.board_mode {
-            BoardMode::Whiteboard => Color::from_rgba8(248, 250, 252, 255),
-            BoardMode::Blackboard => Color::from_rgba8(17, 20, 27, 255),
-            BoardMode::Transparent => {
-                if state.tool.is_click_through() {
-                    Color::from_rgba8(0, 0, 0, 0)
+    fn draw_live_preview(&mut self, preview: &LivePreview, highlighter_opacity: f32, now: Instant) {
+        match preview {
+            LivePreview::Freehand {
+                points,
+                color,
+                width,
+                is_highlighter,
+                is_fading,
+            } => {
+                if *is_fading {
+                    let fs = FadingStroke::new(points.clone(), *color, *width, now, 1.0);
+                    render_fading_stroke(&mut self.composite, &fs, 1.0);
+                } else if *is_highlighter {
+                    render_non_stacking_highlighter_tight(
+                        &mut self.composite,
+                        points,
+                        *color,
+                        *width,
+                        highlighter_opacity,
+                    );
                 } else {
-                    Color::from_rgba8(0, 0, 0, 1)
+                    render_pen_stroke(&mut self.composite, points, *color, *width, 255);
                 }
             }
-        };
-        self.composite.fill(backdrop);
-
-        // 2. Blit static layer via raw source-over memcpy optimization when empty/opaque or PixmapPaint.
-        let blit = PixmapPaint {
-            opacity: 1.0,
-            blend_mode: BlendMode::SourceOver,
-            quality: tiny_skia::FilterQuality::Nearest,
-        };
-        self.composite
-            .draw_pixmap(0, 0, self.static_layer.as_ref(), &blit, Transform::identity(), None);
-
-        // 3. Fading / Laser strokes.
-        for stroke in &state.fading_strokes {
-            let alpha = stroke.alpha_at(now);
-            if alpha > 0.005 {
-                render_fading_stroke(&mut self.composite, stroke, alpha);
-            }
-        }
-
-        // 4. Live rubber-band preview.
-        if let Some(preview) = live {
-            match preview {
-                LivePreview::Freehand {
-                    points,
-                    color,
-                    width,
-                    is_highlighter,
-                    is_fading,
-                } => {
-                    if *is_fading {
-                        let fs = FadingStroke::new(points.clone(), *color, *width, now, 1.0);
-                        render_fading_stroke(&mut self.composite, &fs, 1.0);
-                    } else if *is_highlighter {
-                        render_non_stacking_highlighter(
-                            &mut self.composite,
-                            &mut self.scratch,
-                            points,
-                            *color,
-                            *width,
-                            highlighter_opacity,
-                        );
-                    } else {
-                        render_pen_stroke(&mut self.composite, points, *color, *width, 255);
-                    }
-                }
-                LivePreview::Shape {
-                    kind,
-                    start,
-                    end,
-                    color,
-                    width,
-                } => {
-                    render_shape(&mut self.composite, *kind, *start, *end, *color, *width);
-                }
-            }
-        }
-
-        // 5. Subtle mouse-wheel brush size indicator ring.
-        if let Some(ring) = brush_ring {
-            if now < ring.expires_at {
-                render_brush_ring(&mut self.composite, ring, dpi_scale);
-            }
-        }
-
-        // 6. Subtle bottom-center toast pill.
-        if let Some(t) = toast {
-            if now < t.expires_at {
-                render_toast_pill(&mut self.composite, &t.text, dpi_scale);
+            LivePreview::Shape {
+                kind,
+                start,
+                end,
+                color,
+                width,
+                filled,
+                dashed,
+                rounded,
+            } => {
+                render_shape_styled(
+                    &mut self.composite,
+                    *kind,
+                    *start,
+                    *end,
+                    *color,
+                    *width,
+                    *filled,
+                    *dashed,
+                    *rounded,
+                );
             }
         }
     }
 }
 
-fn render_item(
-    dst: &mut Pixmap,
-    scratch: &mut Pixmap,
-    item: &DrawableItem,
-    highlighter_opacity: f32,
-) {
+fn render_item(dst: &mut Pixmap, item: &DrawableItem, highlighter_opacity: f32) {
     match item {
         DrawableItem::Freehand {
             points,
@@ -209,9 +317,8 @@ fn render_item(
             ..
         } => {
             if *is_highlighter {
-                render_non_stacking_highlighter(
+                render_non_stacking_highlighter_tight(
                     dst,
-                    scratch,
                     points,
                     *color,
                     *width,
@@ -227,8 +334,19 @@ fn render_item(
             end,
             color,
             width,
+            filled,
+            dashed,
+            rounded,
             ..
-        } => render_shape(dst, *kind, *start, *end, *color, *width),
+        } => render_shape_styled(dst, *kind, *start, *end, *color, *width, *filled, *dashed, *rounded),
+        DrawableItem::StepBadge {
+            x,
+            y,
+            number,
+            color,
+            radius,
+            ..
+        } => render_step_badge(dst, *x, *y, *number, *color, *radius),
         DrawableItem::Text {
             x,
             y,
@@ -284,11 +402,20 @@ pub fn render_pen_stroke(
     base_width: f32,
     alpha: u8,
 ) {
+    render_pen_stroke_tf(dst, points, color, base_width, alpha, Transform::identity());
+}
+
+fn render_pen_stroke_tf(
+    dst: &mut Pixmap,
+    points: &[StrokePoint],
+    color: [u8; 3],
+    base_width: f32,
+    alpha: u8,
+    tf: Transform,
+) {
     if points.is_empty() || alpha == 0 {
         return;
     }
-
-    // Check if stylus pressure varies meaningfully (Windows Ink tablet support).
     let has_pressure = points.iter().any(|p| (p.pressure - 1.0).abs() > 0.05);
 
     let mut paint = Paint::default();
@@ -303,12 +430,11 @@ pub fn render_pen_stroke(
                 line_join: LineJoin::Round,
                 ..Stroke::default()
             };
-            dst.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            dst.stroke_path(&path, &paint, &stroke, tf, None);
         }
         return;
     }
 
-    // Pressure-modulated smooth segments.
     let pts = filter_points(points, 1.5);
     for w in pts.windows(2) {
         let avg_p = ((w[0].pressure + w[1].pressure) * 0.5).clamp(0.3, 1.75);
@@ -322,16 +448,15 @@ pub fn render_pen_stroke(
                 line_join: LineJoin::Round,
                 ..Stroke::default()
             };
-            dst.stroke_path(&seg, &paint, &stroke, Transform::identity(), None);
+            dst.stroke_path(&seg, &paint, &stroke, tf, None);
         }
     }
 }
 
-/// Renders a highlighter stroke at full opacity into an isolated scratch region,
-/// then composites onto `dst` once at `opacity` so overlapping bends NEVER self-darken.
-pub fn render_non_stacking_highlighter(
+/// Memory-lean non-stacking highlighter: allocates ONLY a tight bounding-box scratch pixmap
+/// (typically tens of KB instead of 9+ MB) and blends onto `dst` once at uniform `opacity`.
+pub fn render_non_stacking_highlighter_tight(
     dst: &mut Pixmap,
-    scratch: &mut Pixmap,
     points: &[StrokePoint],
     color: [u8; 3],
     width: f32,
@@ -342,64 +467,106 @@ pub fn render_non_stacking_highlighter(
     }
     let pad = width + 8.0;
     let bb = BoundingBox::from_points(points, pad);
-    let w = scratch.width() as i32;
-    let h = scratch.height() as i32;
-    let x0 = (bb.min_x.floor() as i32).clamp(0, w);
-    let y0 = (bb.min_y.floor() as i32).clamp(0, h);
-    let x1 = (bb.max_x.ceil() as i32).clamp(0, w);
-    let y1 = (bb.max_y.ceil() as i32).clamp(0, h);
-    if x0 >= x1 || y0 >= y1 {
+    let Some((x0, y0, x1, y1)) = bb.to_clamped_i32(dst.width(), dst.height()) else {
         return;
-    }
+    };
+    let bw = (x1 - x0) as u32;
+    let bh = (y1 - y0) as u32;
+    let Some(mut local) = Pixmap::new(bw, bh) else {
+        return;
+    };
+    render_pen_stroke_tf(
+        &mut local,
+        points,
+        color,
+        width,
+        255,
+        Transform::from_translate(-(x0 as f32), -(y0 as f32)),
+    );
 
-    // Clear ONLY the bounding box inside scratch (ultra-fast!).
-    let sdata = scratch.data_mut();
-    let sw = w as usize;
-    for y in y0 as usize..y1 as usize {
-        let start = (y * sw + x0 as usize) * 4;
-        let end = (y * sw + x1 as usize) * 4;
-        sdata[start..end].fill(0);
-    }
-
-    // Draw stroke solid opaque onto scratch.
-    render_pen_stroke(scratch, points, color, width, 255);
-
-    // Source-over blend only the dirty bbox onto dst at uniform `opacity`.
     let op = opacity.clamp(0.05, 0.95);
-    let s_ref = scratch.data();
+    let dw = dst.width() as usize;
+    let lw = bw as usize;
+    let s_ref = local.data();
     let d_mut = dst.data_mut();
-    for y in y0 as usize..y1 as usize {
-        for x in x0 as usize..x1 as usize {
-            let i = (y * sw + x) * 4;
-            let raw_sa = s_ref[i + 3];
+    for ly in 0..bh as usize {
+        let dy = y0 as usize + ly;
+        for lx in 0..lw {
+            let si = (ly * lw + lx) * 4;
+            let raw_sa = s_ref[si + 3];
             if raw_sa == 0 {
                 continue;
             }
+            let di = (dy * dw + (x0 as usize + lx)) * 4;
             let sa = (raw_sa as f32) * op;
-            let sr = (s_ref[i] as f32) * op;
-            let sg = (s_ref[i + 1] as f32) * op;
-            let sb = (s_ref[i + 2] as f32) * op;
+            let sr = (s_ref[si] as f32) * op;
+            let sg = (s_ref[si + 1] as f32) * op;
+            let sb = (s_ref[si + 2] as f32) * op;
             let inv_a = 1.0 - (sa / 255.0);
 
-            d_mut[i] = (sr + d_mut[i] as f32 * inv_a).clamp(0.0, 255.0) as u8;
-            d_mut[i + 1] = (sg + d_mut[i + 1] as f32 * inv_a).clamp(0.0, 255.0) as u8;
-            d_mut[i + 2] = (sb + d_mut[i + 2] as f32 * inv_a).clamp(0.0, 255.0) as u8;
-            d_mut[i + 3] = (sa + d_mut[i + 3] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+            d_mut[di] = (sr + d_mut[di] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+            d_mut[di + 1] = (sg + d_mut[di + 1] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+            d_mut[di + 2] = (sb + d_mut[di + 2] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+            d_mut[di + 3] = (sa + d_mut[di + 3] as f32 * inv_a).clamp(0.0, 255.0) as u8;
         }
     }
+}
+
+/// Compatibility helper kept for unit tests comparing uniform alpha invariance.
+pub fn render_non_stacking_highlighter(
+    dst: &mut Pixmap,
+    _scratch: &mut Pixmap,
+    points: &[StrokePoint],
+    color: [u8; 3],
+    width: f32,
+    opacity: f32,
+) {
+    render_non_stacking_highlighter_tight(dst, points, color, width, opacity);
 }
 
 pub fn render_fading_stroke(dst: &mut Pixmap, stroke: &FadingStroke, alpha: f32) {
     let outer_a = ((alpha * 0.34) * 255.0).round().clamp(0.0, 255.0) as u8;
     let core_a = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
     render_pen_stroke(dst, &stroke.points, stroke.color, stroke.width * 2.4, outer_a);
-    // Bright white-tinted inner core for a crisp laser-pointer feel.
     let core_rgb = [
         stroke.color[0].saturating_add(70),
         stroke.color[1].saturating_add(70),
         stroke.color[2].saturating_add(70),
     ];
-    render_pen_stroke(dst, &stroke.points, core_rgb, (stroke.width * 0.72).max(1.5), core_a);
+    render_pen_stroke(
+        dst,
+        &stroke.points,
+        core_rgb,
+        (stroke.width * 0.72).max(1.5),
+        core_a,
+    );
+}
+
+fn push_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path> {
+    let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+    let k = r * 0.552_284_8;
+    let x1 = x + w;
+    let y1 = y + h;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x1 - r, y);
+    if r > 0.01 {
+        pb.cubic_to(x1 - r + k, y, x1, y + r - k, x1, y + r);
+    }
+    pb.line_to(x1, y1 - r);
+    if r > 0.01 {
+        pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+    }
+    pb.line_to(x + r, y1);
+    if r > 0.01 {
+        pb.cubic_to(x + r - k, y1, x, y1 - r + k, x, y1 - r);
+    }
+    pb.line_to(x, y + r);
+    if r > 0.01 {
+        pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    }
+    pb.close();
+    pb.finish()
 }
 
 pub fn render_shape(
@@ -410,14 +577,37 @@ pub fn render_shape(
     color: [u8; 3],
     width: f32,
 ) {
+    render_shape_styled(dst, kind, start, end, color, width, false, false, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_shape_styled(
+    dst: &mut Pixmap,
+    kind: ShapeKind,
+    start: (f32, f32),
+    end: (f32, f32),
+    color: [u8; 3],
+    width: f32,
+    filled: bool,
+    dashed: bool,
+    rounded: bool,
+) {
+    let w = width.max(1.5);
     let mut paint = Paint::default();
     paint.set_color_rgba8(color[0], color[1], color[2], 255);
     paint.anti_alias = true;
 
+    let dash = if dashed {
+        StrokeDash::new(vec![(w * 2.8).max(8.0), (w * 1.9).max(6.0)], 0.0)
+    } else {
+        None
+    };
+
     let stroke = Stroke {
-        width: width.max(1.5),
+        width: w,
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
+        dash,
         ..Stroke::default()
     };
 
@@ -431,54 +621,153 @@ pub fn render_shape(
             }
         }
         ShapeKind::Arrow => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(start.0, start.1);
-            pb.line_to(end.0, end.1);
-            if let Some(p) = pb.finish() {
-                dst.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-            if let Some([tip, left, right]) = arrow_head_points(start, end, width) {
-                let mut hpb = PathBuilder::new();
-                hpb.move_to(tip.0, tip.1);
-                hpb.line_to(left.0, left.1);
-                hpb.line_to(right.0, right.1);
-                hpb.close();
-                if let Some(hp) = hpb.finish() {
-                    dst.fill_path(&hp, &paint, FillRule::Winding, Transform::identity(), None);
+            let Some(geom) = arrow_geometry(start, end, w) else {
+                // Draw clean dot on tiny click.
+                let mut dot = PathBuilder::new();
+                dot.push_circle(start.0, start.1, w * 0.55);
+                if let Some(p) = dot.finish() {
+                    dst.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
                 }
+                return;
+            };
+            // Shaft stops cleanly inside arrowhead with Butt cap so tip is razor-sharp.
+            let shaft_stroke = Stroke {
+                width: w,
+                line_cap: LineCap::Butt,
+                line_join: LineJoin::Round,
+                dash: stroke.dash.clone(),
+                ..Stroke::default()
+            };
+            let mut spb = PathBuilder::new();
+            spb.move_to(start.0, start.1);
+            spb.line_to(geom.shaft_end.0, geom.shaft_end.1);
+            if let Some(p) = spb.finish() {
+                dst.stroke_path(&p, &paint, &shaft_stroke, Transform::identity(), None);
+            }
+            // Round cap dot on tail end only.
+            if !dashed {
+                let mut tail = PathBuilder::new();
+                tail.push_circle(start.0, start.1, w * 0.5);
+                if let Some(tp) = tail.finish() {
+                    dst.fill_path(&tp, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+            // Modern 4-point barbed arrowhead.
+            let [tip, left, notch, right] = geom.head;
+            let mut hpb = PathBuilder::new();
+            hpb.move_to(tip.0, tip.1);
+            hpb.line_to(left.0, left.1);
+            hpb.line_to(notch.0, notch.1);
+            hpb.line_to(right.0, right.1);
+            hpb.close();
+            if let Some(hp) = hpb.finish() {
+                dst.fill_path(&hp, &paint, FillRule::Winding, Transform::identity(), None);
             }
         }
         ShapeKind::Rectangle => {
-            let Some(rect) = Rect::from_ltrb(
-                start.0.min(end.0),
-                start.1.min(end.1),
-                start.0.max(end.0),
-                start.1.max(end.1),
-            ) else {
+            let x0 = start.0.min(end.0);
+            let y0 = start.1.min(end.1);
+            let rw = (end.0 - start.0).abs().max(1.0);
+            let rh = (end.1 - start.1).abs().max(1.0);
+            let rad = if rounded {
+                (w * 1.15).clamp(5.0, 14.0)
+            } else {
+                0.0
+            };
+            let Some(p) = push_rounded_rect_path(x0, y0, rw, rh, rad) else {
                 return;
             };
-            let mut pb = PathBuilder::new();
-            pb.push_rect(rect);
-            if let Some(p) = pb.finish() {
-                dst.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+            if filled {
+                let mut fpaint = Paint::default();
+                fpaint.set_color_rgba8(color[0], color[1], color[2], 56);
+                fpaint.anti_alias = true;
+                dst.fill_path(&p, &fpaint, FillRule::Winding, Transform::identity(), None);
             }
+            dst.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
         }
         ShapeKind::Ellipse => {
-            let Some(rect) = Rect::from_ltrb(
-                start.0.min(end.0),
-                start.1.min(end.1),
-                start.0.max(end.0),
-                start.1.max(end.1),
-            ) else {
+            let x0 = start.0.min(end.0);
+            let y0 = start.1.min(end.1);
+            let x1 = x0 + (end.0 - start.0).abs().max(1.0);
+            let y1 = y0 + (end.1 - start.1).abs().max(1.0);
+            let Some(rect) = Rect::from_ltrb(x0, y0, x1, y1) else {
                 return;
             };
             let mut pb = PathBuilder::new();
             pb.push_oval(rect);
-            if let Some(p) = pb.finish() {
-                dst.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+            let Some(p) = pb.finish() else {
+                return;
+            };
+            if filled {
+                let mut fpaint = Paint::default();
+                fpaint.set_color_rgba8(color[0], color[1], color[2], 56);
+                fpaint.anti_alias = true;
+                dst.fill_path(&p, &fpaint, FillRule::Winding, Transform::identity(), None);
             }
+            dst.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
         }
     }
+}
+
+/// Renders a crisp numbered tutorial callout badge (1, 2, 3...) with automatic contrast ink.
+pub fn render_step_badge(
+    dst: &mut Pixmap,
+    x: f32,
+    y: f32,
+    number: u32,
+    color: [u8; 3],
+    radius: f32,
+) {
+    let r = radius.max(12.0);
+    // Soft outer halo for legibility on busy screenshots.
+    let mut shadow = PathBuilder::new();
+    shadow.push_circle(x, y + 1.5, r + 2.0);
+    if let Some(sp) = shadow.finish() {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(0, 0, 0, 85);
+        paint.anti_alias = true;
+        dst.fill_path(&sp, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    let mut circle = PathBuilder::new();
+    circle.push_circle(x, y, r);
+    if let Some(cp) = circle.finish() {
+        let mut fill = Paint::default();
+        fill.set_color_rgba8(color[0], color[1], color[2], 255);
+        fill.anti_alias = true;
+        dst.fill_path(&cp, &fill, FillRule::Winding, Transform::identity(), None);
+
+        let mut border = Paint::default();
+        border.set_color_rgba8(255, 255, 255, 235);
+        border.anti_alias = true;
+        let st = Stroke {
+            width: (r * 0.12).clamp(1.6, 2.8),
+            ..Stroke::default()
+        };
+        dst.stroke_path(&cp, &border, &st, Transform::identity(), None);
+    }
+
+    // Automatic dark/light text contrast.
+    let luma = 0.299 * color[0] as f32 + 0.587 * color[1] as f32 + 0.114 * color[2] as f32;
+    let fg = if luma > 165.0 {
+        [17, 24, 39, 255]
+    } else {
+        [255, 255, 255, 255]
+    };
+    let label = number.to_string();
+    let fs = (r * (if label.len() > 2 { 0.85 } else if label.len() == 2 { 1.0 } else { 1.15 }))
+        .max(10.0);
+    let (tw, th) = measure_text_styled(&label, fs, "Segoe UI", true);
+    draw_text_onto_pixmap_styled(
+        dst,
+        &label,
+        x - tw * 0.5,
+        y - th * 0.5,
+        fs,
+        fg,
+        "Segoe UI",
+        true,
+    );
 }
 
 fn render_brush_ring(dst: &mut Pixmap, ring: &BrushRing, dpi_scale: f32) {
@@ -513,23 +802,7 @@ pub fn render_rounded_rect(
     fill: Color,
     border: Option<(Color, f32)>,
 ) {
-    let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
-    let k = r * 0.552_284_8;
-    let x1 = x + w;
-    let y1 = y + h;
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x1 - r, y);
-    pb.cubic_to(x1 - r + k, y, x1, y + r - k, x1, y + r);
-    pb.line_to(x1, y1 - r);
-    pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
-    pb.line_to(x + r, y1);
-    pb.cubic_to(x + r - k, y1, x, y1 - r + k, x, y1 - r);
-    pb.line_to(x, y + r);
-    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
-    pb.close();
-
-    if let Some(p) = pb.finish() {
+    if let Some(p) = push_rounded_rect_path(x, y, w, h, radius) {
         let mut paint = Paint::default();
         paint.set_color(fill);
         paint.anti_alias = true;
@@ -548,7 +821,7 @@ pub fn render_rounded_rect(
 }
 
 fn render_toast_pill(dst: &mut Pixmap, text: &str, dpi_scale: f32) {
-    let font_size = 14.5 * dpi_scale.max(1.0);
+    let font_size = 14.0 * dpi_scale.max(1.0);
     let (tw, th) = crate::renderer::text::measure_text(text, font_size, "Segoe UI");
     let pad_x = 18.0 * dpi_scale.max(1.0);
     let pad_y = 9.0 * dpi_scale.max(1.0);
@@ -564,8 +837,8 @@ fn render_toast_pill(dst: &mut Pixmap, text: &str, dpi_scale: f32) {
         pw,
         ph,
         ph * 0.5,
-        Color::from_rgba8(20, 22, 28, 232),
-        Some((Color::from_rgba8(56, 189, 248, 120), 1.0 * dpi_scale.max(1.0))),
+        Color::from_rgba8(20, 22, 28, 236),
+        Some((Color::from_rgba8(56, 189, 248, 125), 1.0 * dpi_scale.max(1.0))),
     );
     draw_text_onto_pixmap(
         dst,

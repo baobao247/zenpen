@@ -1,16 +1,19 @@
-use crate::config::{AppConfig, HotkeyAction, Language, Strings, ToolbarOrientation};
-use crate::geometry::constrain_shape_end;
+use crate::config::{
+    AppConfig, HotkeyAction, Language, SpotlightStyle, Strings, ToolbarOrientation,
+};
+use crate::geometry::{constrain_freehand_line, constrain_shape_end, shape_exact_bounds};
 use crate::renderer::canvas::{BrushRing, CanvasToast, LivePreview};
 use crate::renderer::{copy_rgba_to_bgra_rect, CanvasRenderer, GdiPlusGuard};
 use crate::state::{
     AppState, BoardMode, BoundingBox, DrawableItem, FadingStroke, StrokePoint, Tool, PRESET_WIDTHS,
 };
 use crate::win32::canvas_wnd::CanvasWindow;
-use crate::win32::hotkeys::HotkeyManager;
+use crate::win32::hotkeys::{HotkeyManager, QUICK_COLOR_BASE_ID, QUICK_COLOR_COUNT};
 use crate::win32::screenshot::{
     copy_rgba_to_clipboard, render_snip_overlay, save_rgba_png, ScreenSnapshot,
 };
-use crate::win32::settings_wnd::{SettingsEvent, SettingsWindow};
+use crate::win32::settings_wnd::{SettingsAction, SettingsWindow};
+use crate::win32::shortcuts;
 use crate::win32::spotlight_wnd::SpotlightWindow;
 use crate::win32::toolbar_wnd::{PopoutItem, ToolbarSlot, ToolbarWindow};
 use crate::win32::tray::{
@@ -71,7 +74,13 @@ unsafe extern "system" fn msg_host_proc(
 ) -> LRESULT {
     match msg {
         WM_HOTKEY => {
-            if let Some(action) = HotkeyAction::from_id(wparam as i32) {
+            let id = wparam as i32;
+            if (QUICK_COLOR_BASE_ID..QUICK_COLOR_BASE_ID + QUICK_COLOR_COUNT as i32).contains(&id) {
+                let idx = (id - QUICK_COLOR_BASE_ID) as usize;
+                with_app(|a| a.quick_select_color(idx));
+                return 0;
+            }
+            if let Some(action) = HotkeyAction::from_id(id) {
                 with_app(|a| a.handle_hotkey(action));
             }
             return 0;
@@ -107,6 +116,7 @@ pub struct AppController {
     tray: TrayIcon,
     settings: Option<SettingsWindow>,
     drag: DragState,
+    last_live_bounds: Option<BoundingBox>,
     last_pen_pressure: f32,
     brush_ring: Option<BrushRing>,
     toast: Option<CanvasToast>,
@@ -118,6 +128,7 @@ impl AppController {
         let gdiplus = GdiPlusGuard::init().map_err(|_| "GdiplusStartup failed")?;
         let mut config = AppConfig::load();
         config.sanitize();
+        config.launch_at_startup = shortcuts::is_windows_startup_enabled();
         let dpi_scale = system_dpi_scale();
         let vscreen = VirtualScreen::query();
 
@@ -156,7 +167,9 @@ impl AppController {
         let spotlight = SpotlightWindow::new(
             config.spotlight_radius,
             config.spotlight_color,
+            config.spotlight_style,
             dpi_scale,
+            vscreen,
         )?;
         let mut hotkeys = HotkeyManager::new();
         hotkeys.register_all(msg_hwnd, &config.hotkeys);
@@ -177,6 +190,7 @@ impl AppController {
             tray,
             settings: None,
             drag: DragState::None,
+            last_live_bounds: None,
             last_pen_pressure: 1.0,
             brush_ring: None,
             toast: None,
@@ -190,7 +204,6 @@ impl AppController {
             *cell.borrow_mut() = Some(controller);
         });
 
-        // Standard Win32 UI message loop.
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -248,10 +261,15 @@ impl AppController {
     }
 
     fn render_toolbar(&mut self) {
+        let theme = self.config.resolved_theme();
+        let strings = self.strings();
         self.toolbar.render(
             &self.state,
             self.config.orientation,
             self.config.compact_mode,
+            self.config.toolbar_scale,
+            &theme,
+            strings,
             self.vscreen,
         );
     }
@@ -280,11 +298,16 @@ impl AppController {
                 end: *cur,
                 color: self.state.color,
                 width: self.state.effective_width(),
+                filled: self.state.shape_style.filled,
+                dashed: self.state.shape_style.dashed,
+                rounded: self.config.shape_rounded_rect,
             }),
             _ => None,
         };
 
-        self.renderer.render_frame(
+        let clip = dirty.and_then(|bb| bb.to_clamped_i32(self.renderer.width, self.renderer.height));
+
+        self.renderer.render_frame_region(
             &self.state,
             preview.as_ref(),
             self.brush_ring.as_ref(),
@@ -292,32 +315,39 @@ impl AppController {
             self.config.highlighter_opacity,
             now,
             self.dpi_scale,
+            clip,
         );
 
         let src = self.renderer.composite.data();
         let w = self.renderer.width as usize;
         let h = self.renderer.height as usize;
 
-        if let Some(bb) = dirty {
-            if bb.is_valid() && !self.renderer.static_dirty {
-                let x0 = (bb.min_x.floor() as i32).clamp(0, self.renderer.width as i32) as usize;
-                let y0 = (bb.min_y.floor() as i32).clamp(0, self.renderer.height as i32) as usize;
-                let x1 = (bb.max_x.ceil() as i32).clamp(0, self.renderer.width as i32) as usize;
-                let y1 = (bb.max_y.ceil() as i32).clamp(0, self.renderer.height as i32) as usize;
-                if x1 > x0 && y1 > y0 {
-                    copy_rgba_to_bgra_rect(src, self.canvas.surface.pixels_mut(), w, h, x0, y0, x1, y1);
-                    let r = RECT {
-                        left: x0 as i32,
-                        top: y0 as i32,
-                        right: x1 as i32,
-                        bottom: y1 as i32,
-                    };
-                    self.canvas.present_dirty(Some(r));
-                    if self.toolbar.is_visible() {
-                        self.canvas.ensure_below_toolbar(self.toolbar.hwnd);
-                    }
-                    return;
+        if let Some((x0, y0, x1, y1)) = clip {
+            if self.state.fading_strokes.is_empty()
+                && self.brush_ring.is_none()
+                && self.toast.is_none()
+            {
+                copy_rgba_to_bgra_rect(
+                    src,
+                    self.canvas.surface.pixels_mut(),
+                    w,
+                    h,
+                    x0 as usize,
+                    y0 as usize,
+                    x1 as usize,
+                    y1 as usize,
+                );
+                let r = RECT {
+                    left: x0,
+                    top: y0,
+                    right: x1,
+                    bottom: y1,
+                };
+                self.canvas.present_dirty(Some(r));
+                if self.toolbar.is_visible() {
+                    self.canvas.ensure_below_toolbar(self.toolbar.hwnd);
                 }
+                return;
             }
         }
 
@@ -348,6 +378,17 @@ impl AppController {
         self.canvas.present_full();
     }
 
+    fn quick_select_color(&mut self, idx: usize) {
+        self.state.set_color_index(idx);
+        if self.toolbar.popout_open {
+            let theme = self.config.resolved_theme();
+            let strings = self.strings();
+            self.toolbar
+                .render_popout(&self.state, strings, &theme, self.vscreen);
+        }
+        self.render_toolbar();
+    }
+
     pub fn select_tool(&mut self, tool: Tool) {
         if self.snip_active() {
             self.cancel_snip();
@@ -356,6 +397,7 @@ impl AppController {
             self.canvas.destroy_inline_edit();
         }
         self.drag = DragState::None;
+        self.last_live_bounds = None;
         let prev_ct = self.state.tool.is_click_through();
         self.state.tool = tool;
         let next_ct = tool.is_click_through();
@@ -470,6 +512,30 @@ impl AppController {
         self.render_toolbar();
     }
 
+    fn toggle_spotlight_style(&mut self) {
+        self.config.spotlight_style = match self.config.spotlight_style {
+            SpotlightStyle::Halo => SpotlightStyle::StageDim,
+            SpotlightStyle::StageDim => SpotlightStyle::Halo,
+        };
+        self.spotlight.update_style(
+            self.config.spotlight_radius,
+            self.config.spotlight_color,
+            self.config.spotlight_style,
+            self.dpi_scale,
+        );
+        if !self.state.spotlight_enabled {
+            self.state.spotlight_enabled = true;
+            self.spotlight.set_enabled(true);
+        }
+        let msg = match self.config.spotlight_style {
+            SpotlightStyle::Halo => self.strings().toast_spot_halo,
+            SpotlightStyle::StageDim => self.strings().toast_spot_stage,
+        };
+        let _ = self.config.save();
+        self.show_toast(msg);
+        self.render_toolbar();
+    }
+
     pub fn action_toggle_ghost_mode(&mut self) {
         self.state.ghost_mode = !self.state.ghost_mode;
         self.toolbar.set_visible(!self.state.ghost_mode);
@@ -492,7 +558,6 @@ impl AppController {
             self.toolbar.set_visible(false);
         }
         self.spotlight.hide_temporarily();
-        // Flush pending hide frame.
         unsafe { windows_sys::Win32::Graphics::Gdi::UpdateWindow(self.canvas.hwnd) };
         let snap = ScreenSnapshot::capture_virtual_screen(self.vscreen);
         match snap {
@@ -587,28 +652,43 @@ impl AppController {
             Tool::Cursor => {}
             Tool::Pen | Tool::Highlighter | Tool::FadingInk => {
                 let p = StrokePoint::new(x, y, self.last_pen_pressure);
+                let pad = self.state.effective_width() * 2.2 + 16.0;
+                self.last_live_bounds = Some(BoundingBox::from_rect(x, y, x, y, pad));
                 self.drag = DragState::Freehand {
                     points: vec![p],
                     is_highlighter: self.state.tool == Tool::Highlighter,
                     is_fading: self.state.tool == Tool::FadingInk,
                 };
                 self.canvas.capture_mouse();
-                self.render_canvas(None);
+                self.render_canvas(self.last_live_bounds);
             }
             Tool::Shape(_) => {
+                let bb = shape_exact_bounds(
+                    self.state.active_shape,
+                    (x, y),
+                    (x, y),
+                    self.state.effective_width(),
+                );
+                self.last_live_bounds = Some(bb);
                 self.drag = DragState::Shape {
                     start: (x, y),
                     cur: (x, y),
                 };
                 self.canvas.capture_mouse();
             }
+            Tool::StepStamp => {
+                let bb = self.state.place_step_badge(x, y, self.dpi_scale);
+                self.renderer.invalidate_static();
+                self.render_canvas(Some(bb));
+                self.render_toolbar();
+            }
             Tool::Eraser => {
                 self.state.begin_erase_gesture();
                 self.drag = DragState::Eraser;
                 self.canvas.capture_mouse();
-                if self.state.erase_at(x, y, self.state.effective_width() * 0.5).is_some() {
+                if let Some(bb) = self.state.erase_at(x, y, self.state.effective_width() * 0.5) {
                     self.renderer.invalidate_static();
-                    self.render_canvas(None);
+                    self.render_canvas(Some(bb));
                 }
             }
             Tool::Text => {
@@ -622,28 +702,77 @@ impl AppController {
     pub fn on_canvas_mouse_move(&mut self, x: f32, y: f32, shift: bool) {
         match &mut self.drag {
             DragState::None => {}
-            DragState::Freehand { points, .. } => {
+            DragState::Freehand {
+                points,
+                is_highlighter,
+                is_fading,
+            } => {
+                let width = self.state.effective_width();
+                // Hold Shift in Pen / Highlighter mode to draw a clean straight snapped line!
+                if shift && !*is_fading {
+                    let start = points[0];
+                    let snapped = constrain_freehand_line((start.x, start.y), (x, y));
+                    let p_end = StrokePoint::new(snapped.0, snapped.1, 1.0);
+                    points.truncate(1);
+                    points.push(p_end);
+                    let cur_bb = BoundingBox::from_points(points, width * 2.0 + 16.0);
+                    let dirty = match self.last_live_bounds {
+                        Some(prev) => prev.union(&cur_bb),
+                        None => cur_bb,
+                    };
+                    self.last_live_bounds = Some(cur_bb);
+                    self.render_canvas(Some(dirty));
+                    return;
+                }
+
+                // Coalesce sub-pixel mouse jitter (great for 1000Hz gaming mice).
+                if let Some(last) = points.last() {
+                    let dx = x - last.x;
+                    let dy = y - last.y;
+                    if dx * dx + dy * dy < 2.25 {
+                        return;
+                    }
+                }
                 let p = StrokePoint::new(x, y, self.last_pen_pressure);
                 let prev = points.last().copied().unwrap_or(p);
                 points.push(p);
-                let pad = self.state.effective_width() * 2.5 + 16.0;
-                let dirty = BoundingBox::from_rect(prev.x, prev.y, p.x, p.y, pad);
+                let cur_bb = if *is_highlighter {
+                    BoundingBox::from_points(points, width * 1.9 + 14.0)
+                } else {
+                    BoundingBox::from_rect(prev.x, prev.y, p.x, p.y, width * 2.2 + 16.0)
+                };
+                let dirty = if *is_highlighter {
+                    match self.last_live_bounds {
+                        Some(prev_b) => prev_b.union(&cur_bb),
+                        None => cur_bb,
+                    }
+                } else {
+                    cur_bb
+                };
+                self.last_live_bounds = Some(BoundingBox::from_points(points, width * 2.2 + 16.0));
                 self.render_canvas(Some(dirty));
             }
             DragState::Shape { start, cur } => {
-                let prev = *cur;
                 let next = constrain_shape_end(self.state.active_shape, *start, (x, y), shift);
                 *cur = next;
-                let pad = self.state.effective_width() * 4.5 + 36.0;
-                let dirty = BoundingBox::from_rect(start.0, start.1, prev.0, prev.1, pad)
-                    .union(&BoundingBox::from_rect(start.0, start.1, next.0, next.1, pad));
+                let cur_bb = shape_exact_bounds(
+                    self.state.active_shape,
+                    *start,
+                    next,
+                    self.state.effective_width(),
+                );
+                let dirty = match self.last_live_bounds {
+                    Some(prev) => prev.union(&cur_bb),
+                    None => cur_bb,
+                };
+                self.last_live_bounds = Some(cur_bb);
                 self.render_canvas(Some(dirty));
             }
             DragState::Eraser => {
                 let rad = self.state.effective_width() * 0.5;
-                if self.state.erase_at(x, y, rad).is_some() {
+                if let Some(bb) = self.state.erase_at(x, y, rad) {
                     self.renderer.invalidate_static();
-                    self.render_canvas(None);
+                    self.render_canvas(Some(bb));
                 }
             }
             DragState::Snip { start, cur } => {
@@ -657,6 +786,7 @@ impl AppController {
 
     pub fn on_canvas_mouse_up(&mut self, x: f32, y: f32, shift: bool) {
         let prev_drag = std::mem::replace(&mut self.drag, DragState::None);
+        let prev_live_bb = self.last_live_bounds.take();
         if !matches!(prev_drag, DragState::None) {
             self.canvas.release_mouse();
         }
@@ -667,7 +797,14 @@ impl AppController {
                 is_highlighter,
                 is_fading,
             } => {
-                points.push(StrokePoint::new(x, y, self.last_pen_pressure));
+                if shift && !is_fading && !points.is_empty() {
+                    let s = points[0];
+                    let snapped = constrain_freehand_line((s.x, s.y), (x, y));
+                    points.truncate(1);
+                    points.push(StrokePoint::new(snapped.0, snapped.1, 1.0));
+                } else {
+                    points.push(StrokePoint::new(x, y, self.last_pen_pressure));
+                }
                 let width = self.state.effective_width();
                 if is_fading {
                     let fs = FadingStroke::new(
@@ -683,10 +820,13 @@ impl AppController {
                 } else {
                     let item =
                         DrawableItem::new_freehand(points, self.state.color, width, is_highlighter);
-                    let bb = item.bounds();
+                    let dirty = match prev_live_bb {
+                        Some(p) => p.union(&item.bounds()),
+                        None => item.bounds(),
+                    };
                     self.state.push_item(item);
                     self.renderer.invalidate_static();
-                    self.render_canvas(Some(bb));
+                    self.render_canvas(Some(dirty));
                     self.render_toolbar();
                 }
             }
@@ -695,20 +835,26 @@ impl AppController {
                 let dx = end.0 - start.0;
                 let dy = end.1 - start.1;
                 if dx * dx + dy * dy >= 4.0 {
-                    let item = DrawableItem::new_shape(
+                    let item = DrawableItem::new_shape_styled(
                         self.state.active_shape,
                         start,
                         end,
                         self.state.color,
                         self.state.effective_width(),
+                        self.state.shape_style.filled,
+                        self.state.shape_style.dashed,
+                        self.config.shape_rounded_rect,
                     );
-                    let bb = item.bounds();
+                    let dirty = match prev_live_bb {
+                        Some(p) => p.union(&item.bounds()),
+                        None => item.bounds(),
+                    };
                     self.state.push_item(item);
                     self.renderer.invalidate_static();
-                    self.render_canvas(Some(bb));
+                    self.render_canvas(Some(dirty));
                     self.render_toolbar();
                 } else {
-                    self.render_canvas(None);
+                    self.render_canvas(prev_live_bb);
                 }
             }
             DragState::Eraser => {
@@ -720,7 +866,6 @@ impl AppController {
                     let dx = (cur.0 - s.0).abs();
                     let dy = (cur.1 - s.1).abs();
                     if dx < 6.0 && dy < 6.0 {
-                        // Quick click captures full screen.
                         self.confirm_snip_fullscreen();
                     } else {
                         self.finish_snip_rect(
@@ -743,8 +888,9 @@ impl AppController {
         }
         if !matches!(self.drag, DragState::None) {
             self.drag = DragState::None;
+            let bb = self.last_live_bounds.take();
             self.canvas.release_mouse();
-            self.render_canvas(None);
+            self.render_canvas(bb);
             return;
         }
         self.select_tool(Tool::Cursor);
@@ -812,7 +958,8 @@ impl AppController {
 
     pub fn on_toolbar_mouse_move(&mut self, x: f32, y: f32) {
         let strings = self.strings();
-        if self.toolbar.update_drag(self.vscreen, &self.state, strings) {
+        let theme = self.config.resolved_theme();
+        if self.toolbar.update_drag(self.vscreen, &self.state, strings, &theme) {
             return;
         }
         let hit = self.toolbar.hit_test(x, y);
@@ -831,6 +978,7 @@ impl AppController {
                     label,
                     hk,
                     self.config.orientation,
+                    &theme,
                     self.vscreen,
                 );
             } else {
@@ -887,7 +1035,9 @@ impl AppController {
             }
             ToolbarSlot::ColorDot => {
                 let strings = self.strings();
-                self.toolbar.toggle_popout(&self.state, strings, self.vscreen);
+                let theme = self.config.resolved_theme();
+                self.toolbar
+                    .toggle_popout(&self.state, strings, &theme, self.vscreen);
                 self.render_toolbar();
             }
             ToolbarSlot::Board => self.action_cycle_board(),
@@ -920,12 +1070,18 @@ impl AppController {
     }
 
     pub fn on_toolbar_right_click(&mut self, x: f32, y: f32) {
-        if let Some(ToolbarSlot::Shape) = self.toolbar.hit_test(x, y) {
-            let strings = self.strings();
-            self.toolbar.toggle_popout(&self.state, strings, self.vscreen);
-            self.render_toolbar();
-        } else {
-            self.on_tray_right_click();
+        match self.toolbar.hit_test(x, y) {
+            Some(ToolbarSlot::Shape) => {
+                let strings = self.strings();
+                let theme = self.config.resolved_theme();
+                self.toolbar
+                    .toggle_popout(&self.state, strings, &theme, self.vscreen);
+                self.render_toolbar();
+            }
+            Some(ToolbarSlot::Spotlight) => {
+                self.toggle_spotlight_style();
+            }
+            _ => self.on_tray_right_click(),
         }
     }
 
@@ -942,7 +1098,9 @@ impl AppController {
         if hit != self.toolbar.hover_popout {
             self.toolbar.hover_popout = hit;
             let strings = self.strings();
-            self.toolbar.render_popout(&self.state, strings, self.vscreen);
+            let theme = self.config.resolved_theme();
+            self.toolbar
+                .render_popout(&self.state, strings, &theme, self.vscreen);
         }
     }
 
@@ -950,7 +1108,9 @@ impl AppController {
         if self.toolbar.hover_popout.is_some() {
             self.toolbar.hover_popout = None;
             let strings = self.strings();
-            self.toolbar.render_popout(&self.state, strings, self.vscreen);
+            let theme = self.config.resolved_theme();
+            self.toolbar
+                .render_popout(&self.state, strings, &theme, self.vscreen);
         }
     }
 
@@ -974,9 +1134,25 @@ impl AppController {
                 self.state.active_shape = kind;
                 self.select_tool(Tool::Shape(kind));
             }
+            PopoutItem::StepStamp => {
+                self.select_tool(Tool::StepStamp);
+            }
+            PopoutItem::ToggleFill => {
+                self.state.shape_style.filled = !self.state.shape_style.filled;
+            }
+            PopoutItem::ToggleDash => {
+                self.state.shape_style.dashed = !self.state.shape_style.dashed;
+            }
+            PopoutItem::ResetStep => {
+                self.state.reset_step_counter();
+                let msg = self.strings().toast_step_reset;
+                self.show_toast(msg);
+            }
         }
         let strings = self.strings();
-        self.toolbar.render_popout(&self.state, strings, self.vscreen);
+        let theme = self.config.resolved_theme();
+        self.toolbar
+            .render_popout(&self.state, strings, &theme, self.vscreen);
         self.render_toolbar();
     }
 
@@ -1002,21 +1178,23 @@ impl AppController {
             MENU_SETTINGS => self.open_settings(),
             MENU_LANG_VI => self.set_language(Language::Vi),
             MENU_LANG_EN => self.set_language(Language::En),
-            MENU_OPEN_SHOTS => {
-                let _ = std::fs::create_dir_all(&self.config.screenshot_dir);
-                unsafe {
-                    ShellExecuteW(
-                        ptr::null_mut(),
-                        wide_null("open").as_ptr(),
-                        wide_null(&self.config.screenshot_dir).as_ptr(),
-                        ptr::null(),
-                        ptr::null(),
-                        1,
-                    );
-                }
-            }
+            MENU_OPEN_SHOTS => self.open_screenshots_folder(),
             MENU_EXIT => unsafe { PostQuitMessage(0) },
             _ => {}
+        }
+    }
+
+    fn open_screenshots_folder(&self) {
+        let _ = std::fs::create_dir_all(&self.config.screenshot_dir);
+        unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                wide_null("open").as_ptr(),
+                wide_null(&self.config.screenshot_dir).as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+            );
         }
     }
 
@@ -1024,14 +1202,15 @@ impl AppController {
         self.config.language = lang;
         self.tray.update_language(lang);
         self.render_toolbar();
+        if let Some(ref mut dlg) = self.settings {
+            dlg.render(&self.config, &self.hotkeys.conflicts);
+        }
         let _ = self.config.save();
     }
 
     pub fn open_settings(&mut self) {
         if let Some(s) = &self.settings {
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(s.hwnd);
-            }
+            s.focus();
             return;
         }
         if let Ok(win) = SettingsWindow::open(&self.config, &self.hotkeys.conflicts, self.dpi_scale)
@@ -1044,35 +1223,88 @@ impl AppController {
         self.settings = None;
     }
 
-    pub fn on_settings_command(&mut self, id: usize) {
-        let Some(ref mut dlg) = self.settings else {
-            return;
-        };
-        match dlg.handle_command(id) {
-            SettingsEvent::None => {}
-            SettingsEvent::Close => self.settings = None,
-            SettingsEvent::Save => {
-                dlg.read_into_config(&mut self.config);
-                self.hotkeys.register_all(self.msg_hwnd, &self.config.hotkeys);
+    fn apply_settings_action(&mut self, action: SettingsAction) {
+        match action {
+            SettingsAction::None => {}
+            SettingsAction::Close => self.settings = None,
+            SettingsAction::ConfigChanged => {
                 self.tray.update_language(self.config.language);
-                self.spotlight.render_graphic(
+                self.spotlight.update_style(
                     self.config.spotlight_radius,
                     self.config.spotlight_color,
+                    self.config.spotlight_style,
                     self.dpi_scale,
                 );
                 let _ = self.config.save();
-                self.settings = None;
                 self.renderer.invalidate_static();
                 self.render_canvas(None);
                 self.render_toolbar();
             }
+            SettingsAction::HotkeysChanged => {
+                self.hotkeys.register_all(self.msg_hwnd, &self.config.hotkeys);
+                let _ = self.config.save();
+                if let Some(ref mut dlg) = self.settings {
+                    dlg.render(&self.config, &self.hotkeys.conflicts);
+                }
+            }
+            SettingsAction::StartupToggled(enabled) => {
+                if shortcuts::set_windows_startup(enabled).is_err() {
+                    self.config.launch_at_startup = !enabled;
+                    if let Some(ref mut dlg) = self.settings {
+                        dlg.render(&self.config, &self.hotkeys.conflicts);
+                    }
+                }
+                let _ = self.config.save();
+            }
+            SettingsAction::CreateShortcuts => {
+                let msg = if shortcuts::create_desktop_and_start_menu_shortcuts().is_ok() {
+                    self.strings().toast_shortcuts_ok
+                } else {
+                    self.strings().toast_shortcuts_err
+                };
+                self.show_toast(msg);
+            }
+            SettingsAction::OpenShotsFolder => self.open_screenshots_folder(),
+        }
+    }
+
+    pub fn on_settings_mouse_move(&mut self, x: f32, y: f32) {
+        let action = if let Some(ref mut dlg) = self.settings {
+            dlg.on_mouse_move(x, y, &mut self.config, &self.hotkeys.conflicts)
+        } else {
+            SettingsAction::None
+        };
+        self.apply_settings_action(action);
+    }
+
+    pub fn on_settings_mouse_leave(&mut self) {
+        if let Some(ref mut dlg) = self.settings {
+            dlg.on_mouse_leave(&self.config, &self.hotkeys.conflicts);
+        }
+    }
+
+    pub fn on_settings_mouse_down(&mut self, x: f32, y: f32) {
+        let action = if let Some(ref mut dlg) = self.settings {
+            dlg.on_mouse_down(x, y, &mut self.config, &self.hotkeys.conflicts)
+        } else {
+            SettingsAction::None
+        };
+        self.apply_settings_action(action);
+    }
+
+    pub fn on_settings_mouse_up(&mut self) {
+        if let Some(ref mut dlg) = self.settings {
+            dlg.on_mouse_up();
         }
     }
 
     pub fn on_settings_key(&mut self, vk: u32) -> bool {
-        if let Some(ref mut dlg) = self.settings {
-            return dlg.handle_key(vk);
-        }
-        false
+        let (handled, action) = if let Some(ref mut dlg) = self.settings {
+            dlg.on_key(vk, &mut self.config, &self.hotkeys.conflicts)
+        } else {
+            (false, SettingsAction::None)
+        };
+        self.apply_settings_action(action);
+        handled
     }
 }

@@ -3,6 +3,7 @@ pub mod canvas_wnd;
 pub mod hotkeys;
 pub mod screenshot;
 pub mod settings_wnd;
+pub mod shortcuts;
 pub mod spotlight_wnd;
 pub mod toolbar_wnd;
 pub mod tray;

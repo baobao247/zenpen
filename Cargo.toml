@@ -1,6 +1,6 @@
 [package]
 name = "zenpen"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 authors = ["ZenPen"]
 description = "Minimal, ultra-fast native Windows 11 screen annotation tool in pure Rust (Epic Pen inspired)"
@@ -33,6 +33,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_Com",
+    "Win32_System_Registry",
     "Win32_Security",
 ] }
 

@@ -12,6 +12,7 @@ pub enum IconKind {
     Line,
     Rect,
     Ellipse,
+    StepBadge,
     Text,
     Laser,
     Board,
@@ -27,6 +28,11 @@ pub enum IconKind {
     Expand,
     FlipOrient,
     DragGrip,
+    Palette,
+    Sliders,
+    Keyboard,
+    Monitor,
+    Close,
 }
 
 fn make_stroke(width: f32) -> Stroke {
@@ -140,15 +146,17 @@ pub fn draw_icon(
         }
         IconKind::Arrow => {
             let mut pb = PathBuilder::new();
-            pb.move_to(5.0, 19.0);
-            pb.line_to(18.5, 5.5);
+            pb.move_to(4.5, 19.5);
+            pb.line_to(16.0, 8.0);
             stroke_path(pb, pixmap, &stroke);
 
             let mut head = PathBuilder::new();
-            head.move_to(10.5, 5.5);
-            head.line_to(18.8, 5.5);
-            head.line_to(18.8, 13.8);
-            stroke_path(head, pixmap, &stroke);
+            head.move_to(19.6, 4.4);
+            head.line_to(10.2, 6.2);
+            head.line_to(14.0, 10.0);
+            head.line_to(17.8, 13.8);
+            head.close();
+            fill_path(head, pixmap);
         }
         IconKind::Line => {
             let mut pb = PathBuilder::new();
@@ -165,10 +173,21 @@ pub fn draw_icon(
         }
         IconKind::Ellipse => {
             let mut pb = PathBuilder::new();
-            pb.push_oval(
-                tiny_skia::Rect::from_ltrb(4.0, 5.5, 20.0, 18.5).unwrap(),
-            );
+            pb.push_oval(tiny_skia::Rect::from_ltrb(4.0, 5.5, 20.0, 18.5).unwrap());
             stroke_path(pb, pixmap, &stroke);
+        }
+        IconKind::StepBadge => {
+            let mut ring = PathBuilder::new();
+            ring.push_circle(12.0, 12.0, 8.8);
+            stroke_path(ring, pixmap, &stroke);
+            // Crisp numeral "1" inside the badge.
+            let mut one = PathBuilder::new();
+            one.move_to(10.0, 9.4);
+            one.line_to(12.4, 7.6);
+            one.line_to(12.4, 16.4);
+            one.move_to(9.8, 16.4);
+            one.line_to(14.8, 16.4);
+            stroke_path(one, pixmap, &make_stroke(2.0));
         }
         IconKind::Text => {
             let mut pb = PathBuilder::new();
@@ -361,6 +380,66 @@ pub fn draw_icon(
                 }
             }
             fill_path(pb, pixmap);
+        }
+        IconKind::Palette => {
+            let mut c = PathBuilder::new();
+            c.push_circle(12.0, 12.0, 8.5);
+            stroke_path(c, pixmap, &stroke);
+            let mut dots = PathBuilder::new();
+            for &(dx, dy) in &[(9.0, 9.0), (14.5, 8.8), (15.5, 13.8), (9.5, 15.0)] {
+                dots.push_circle(dx, dy, 1.4);
+            }
+            fill_path(dots, pixmap);
+        }
+        IconKind::Sliders => {
+            let mut lines = PathBuilder::new();
+            lines.move_to(4.0, 7.5);
+            lines.line_to(20.0, 7.5);
+            lines.move_to(4.0, 12.5);
+            lines.line_to(20.0, 12.5);
+            lines.move_to(4.0, 17.5);
+            lines.line_to(20.0, 17.5);
+            stroke_path(lines, pixmap, &thin);
+            let mut knobs = PathBuilder::new();
+            knobs.push_circle(9.0, 7.5, 2.1);
+            knobs.push_circle(15.5, 12.5, 2.1);
+            knobs.push_circle(11.0, 17.5, 2.1);
+            fill_path(knobs, pixmap);
+        }
+        IconKind::Keyboard => {
+            let mut pb = PathBuilder::new();
+            if let Some(r) = tiny_skia::Rect::from_ltrb(3.0, 6.0, 21.0, 18.0) {
+                pb.push_rect(r);
+            }
+            stroke_path(pb, pixmap, &stroke);
+            let mut keys = PathBuilder::new();
+            for &kx in &[6.5, 10.2, 13.8, 17.5] {
+                keys.push_circle(kx, 10.0, 1.0);
+            }
+            keys.move_to(7.0, 14.5);
+            keys.line_to(17.0, 14.5);
+            stroke_path(keys, pixmap, &thin);
+        }
+        IconKind::Monitor => {
+            let mut pb = PathBuilder::new();
+            if let Some(r) = tiny_skia::Rect::from_ltrb(3.2, 4.5, 20.8, 16.0) {
+                pb.push_rect(r);
+            }
+            stroke_path(pb, pixmap, &stroke);
+            let mut stand = PathBuilder::new();
+            stand.move_to(12.0, 16.0);
+            stand.line_to(12.0, 19.5);
+            stand.move_to(8.0, 19.5);
+            stand.line_to(16.0, 19.5);
+            stroke_path(stand, pixmap, &stroke);
+        }
+        IconKind::Close => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(6.5, 6.5);
+            pb.line_to(17.5, 17.5);
+            pb.move_to(17.5, 6.5);
+            pb.line_to(6.5, 17.5);
+            stroke_path(pb, pixmap, &make_stroke(2.0));
         }
     }
 }
