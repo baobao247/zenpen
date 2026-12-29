@@ -6,8 +6,15 @@ use zenpen::win32::{
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--install-shortcuts") {
-        let _ = shortcuts::create_desktop_and_start_menu_shortcuts();
+    let install_shortcuts = args.iter().any(|a| a == "--install-shortcuts");
+    let reset_config = args.iter().any(|a| a == "--reset-config");
+    if install_shortcuts || reset_config {
+        if install_shortcuts {
+            let _ = shortcuts::create_desktop_and_start_menu_shortcuts();
+        }
+        if reset_config {
+            let _ = zenpen::config::AppConfig::default().save();
+        }
         return;
     }
 

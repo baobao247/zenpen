@@ -72,7 +72,7 @@ fn test_config_roundtrip_and_corrupt_recovery() {
     std::fs::write(&tmp, "{{{{not valid toml!!!!").expect("write corrupt");
     let recovered = AppConfig::load_from(&tmp);
     assert_eq!(recovered.language, Language::Vi);
-    assert!((recovered.fading_duration_secs - 2.5).abs() < 0.01);
+    assert!((recovered.fading_duration_secs - 2.0).abs() < 0.01);
 
     // Extreme values clamped safely.
     let mut extreme = AppConfig {
@@ -85,7 +85,7 @@ fn test_config_roundtrip_and_corrupt_recovery() {
         ..AppConfig::default()
     };
     extreme.sanitize();
-    assert!((extreme.fading_duration_secs - 2.5).abs() < 0.01);
+    assert!((extreme.fading_duration_secs - 2.0).abs() < 0.01);
     assert!(extreme.highlighter_opacity <= 0.70);
     assert!(extreme.spotlight_radius >= 16.0);
     assert!(extreme.toolbar_opacity >= 0.68);
@@ -571,5 +571,121 @@ fn test_betatest002_config_fields() {
     assert!(!loaded.natural_pen_physics);
     assert!(loaded.text_bold_default);
     assert!(loaded.text_pill_default);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn test_head_to_tail_progressive_fade_math() {
+    use zenpen::config::FadeStyle;
+    use zenpen::state::FadingItem;
+
+    let t0 = Instant::now();
+    let item = DrawableItem::new_freehand(
+        vec![StrokePoint::new(10.0, 50.0, 1.0), StrokePoint::new(210.0, 50.0, 1.0)],
+        [56, 189, 248],
+        5.0,
+        false,
+    );
+
+    let fi = FadingItem::with_style(item.clone(), t0, 1.0, 2.0, FadeStyle::HeadToTail);
+    // During hold period, every segment is fully opaque.
+    let during_hold = t0 + Duration::from_millis(500);
+    assert!((fi.segment_alpha_at(0.0, during_hold) - 1.0).abs() < 0.001);
+    assert!((fi.segment_alpha_at(0.5, during_hold) - 1.0).abs() < 0.001);
+    assert!((fi.segment_alpha_at(1.0, during_hold) - 1.0).abs() < 0.001);
+
+    // Mid-fade: head (u=0.0) has dissolved strictly before tail (u=1.0).
+    let mid = t0 + Duration::from_millis(2000); // t = 0.5
+    let a_head = fi.segment_alpha_at(0.0, mid);
+    let a_mid = fi.segment_alpha_at(0.5, mid);
+    let a_tail = fi.segment_alpha_at(1.0, mid);
+    assert!(a_head <= a_mid && a_mid <= a_tail, "not monotonic: {a_head}, {a_mid}, {a_tail}");
+    assert!(a_head < 0.05 && a_tail > 0.95, "expected clear head-to-tail wipe: {a_head} vs {a_tail}");
+
+    // At end of fade, everything is gone.
+    let ended = t0 + Duration::from_millis(3100);
+    assert_eq!(fi.segment_alpha_at(0.0, ended), 0.0);
+    assert_eq!(fi.segment_alpha_at(1.0, ended), 0.0);
+
+    // Uniform style returns identical alpha across all u.
+    let fi_u = FadingItem::with_style(item, t0, 1.0, 2.0, FadeStyle::Uniform);
+    assert!((fi_u.segment_alpha_at(0.0, mid) - fi_u.segment_alpha_at(1.0, mid)).abs() < 0.0001);
+}
+
+#[test]
+fn test_head_to_tail_render_freehand_and_arrow() {
+    use zenpen::config::FadeStyle;
+    use zenpen::renderer::canvas::render_fading_item;
+    use zenpen::state::FadingItem;
+
+    let t0 = Instant::now();
+    let mid = t0 + Duration::from_millis(2000); // hold=1.0, fade=2.0 -> t=0.5
+
+    // Freehand horizontal stroke from x=20 to x=220.
+    let stroke = DrawableItem::new_freehand(
+        vec![StrokePoint::new(20.0, 50.0, 1.0), StrokePoint::new(220.0, 50.0, 1.0)],
+        [255, 59, 92],
+        10.0,
+        false,
+    );
+    let fi_stroke = FadingItem::with_style(stroke, t0, 1.0, 2.0, FadeStyle::HeadToTail);
+    let mut pm_stroke = Pixmap::new(260, 100).unwrap();
+    render_fading_item(&mut pm_stroke, &fi_stroke, mid, 0.32);
+
+    let head_a = pm_stroke.data()[(50 * 260 + 30) * 4 + 3];
+    let tail_a = pm_stroke.data()[(50 * 260 + 210) * 4 + 3];
+    assert!(
+        head_a < 30 && tail_a > 200,
+        "expected freehand head faded ({head_a}) & tail bright ({tail_a})"
+    );
+
+    // Arrow from x=20 to x=220.
+    let arrow = DrawableItem::new_shape(
+        ShapeKind::Arrow,
+        (20.0, 50.0),
+        (220.0, 50.0),
+        [56, 189, 248],
+        8.0,
+    );
+    let fi_arrow = FadingItem::with_style(arrow, t0, 1.0, 2.0, FadeStyle::HeadToTail);
+    let mut pm_arrow = Pixmap::new(260, 100).unwrap();
+    render_fading_item(&mut pm_arrow, &fi_arrow, mid, 0.32);
+
+    let arrow_head_start_a = pm_arrow.data()[(50 * 260 + 30) * 4 + 3];
+    let arrow_tip_a = pm_arrow.data()[(50 * 260 + 205) * 4 + 3];
+    assert!(
+        arrow_head_start_a < 30 && arrow_tip_a > 200,
+        "expected arrow start faded ({arrow_head_start_a}) & tip bright ({arrow_tip_a})"
+    );
+
+    // Degenerate single-point freehand and zero-length shape must never panic.
+    let single = DrawableItem::new_freehand(vec![StrokePoint::new(50.0, 50.0, 1.0)], [255, 255, 255], 6.0, false);
+    let fi_single = FadingItem::with_style(single, t0, 1.0, 2.0, FadeStyle::HeadToTail);
+    render_fading_item(&mut pm_stroke, &fi_single, mid, 0.32);
+}
+
+#[test]
+fn test_betatest003_optimal_defaults_and_fade_style_roundtrip() {
+    use zenpen::config::FadeStyle;
+    let d = AppConfig::default();
+    assert_eq!(d.toolbar_x, -1);
+    assert_eq!(d.toolbar_y, -1);
+    assert_eq!(d.fade_style, FadeStyle::HeadToTail);
+    assert!(d.text_bold_default);
+    assert!(d.text_pill_default);
+    assert!((d.spotlight_radius - 34.0).abs() < 0.01);
+    assert!((d.highlighter_opacity - 0.32).abs() < 0.01);
+    assert!((d.auto_fade_hold_secs - 1.4).abs() < 0.01);
+    assert!((d.fading_duration_secs - 2.0).abs() < 0.01);
+    assert!((d.toolbar_opacity - 0.95).abs() < 0.01);
+
+    let tmp = std::env::temp_dir().join("zenpen_test_betatest003.toml");
+    let cfg = AppConfig {
+        fade_style: FadeStyle::Uniform,
+        ..AppConfig::default()
+    };
+    cfg.save_to(&tmp).expect("save");
+    let loaded = AppConfig::load_from(&tmp);
+    assert_eq!(loaded.fade_style, FadeStyle::Uniform);
     let _ = std::fs::remove_file(&tmp);
 }

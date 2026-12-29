@@ -1,3 +1,4 @@
+use crate::config::FadeStyle;
 use crate::geometry::{item_hit_test, shape_exact_bounds};
 use std::time::Instant;
 
@@ -17,16 +18,16 @@ pub const PALETTE_COLORS: [[u8; 3]; 12] = [
 ];
 
 pub const SPOTLIGHT_PRESETS: [[u8; 4]; 6] = [
-    [250, 204, 21, 145], // Yellow
-    [56, 189, 248, 145], // Sky Blue
-    [244, 63, 94, 145],  // Rose
-    [74, 222, 128, 145], // Mint
-    [167, 139, 250, 145], // Violet
-    [255, 255, 255, 135], // White
+    [250, 204, 21, 112], // Yellow
+    [56, 189, 248, 112], // Sky Blue
+    [244, 63, 94, 112],  // Rose
+    [74, 222, 128, 112], // Mint
+    [167, 139, 250, 112], // Violet
+    [255, 255, 255, 108], // White
 ];
 
-pub const PRESET_WIDTHS: [f32; 4] = [3.0, 6.0, 12.0, 22.0];
-pub const HIGHLIGHTER_WIDTH_MULT: f32 = 2.6;
+pub const PRESET_WIDTHS: [f32; 4] = [2.5, 4.5, 9.0, 16.0];
+pub const HIGHLIGHTER_WIDTH_MULT: f32 = 3.2;
 pub const MIN_BRUSH_WIDTH: f32 = 1.5;
 pub const MAX_BRUSH_WIDTH: f32 = 64.0;
 
@@ -453,15 +454,27 @@ pub struct FadingItem {
     pub created_at: Instant,
     pub hold_secs: f32,
     pub fade_secs: f32,
+    pub fade_style: FadeStyle,
 }
 
 impl FadingItem {
     pub fn new(item: DrawableItem, created_at: Instant, hold_secs: f32, fade_secs: f32) -> Self {
+        Self::with_style(item, created_at, hold_secs, fade_secs, FadeStyle::HeadToTail)
+    }
+
+    pub fn with_style(
+        item: DrawableItem,
+        created_at: Instant,
+        hold_secs: f32,
+        fade_secs: f32,
+        fade_style: FadeStyle,
+    ) -> Self {
         Self {
             item,
             created_at,
             hold_secs: hold_secs.max(0.2),
             fade_secs: fade_secs.max(0.3),
+            fade_style,
         }
     }
 
@@ -475,6 +488,34 @@ impl FadingItem {
         } else {
             let t = 1.0 - ((elapsed - self.hold_secs) / self.fade_secs);
             t.powf(1.4).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Returns progressive opacity for normalized position `u ∈ [0.0, 1.0]` along the item.
+    /// In `HeadToTail` mode, head (`u = 0.0`) smoothly dissolves before tail (`u = 1.0`).
+    pub fn segment_alpha_at(&self, u: f32, now: Instant) -> f32 {
+        if self.fade_style == FadeStyle::Uniform {
+            return self.alpha_at(now);
+        }
+        let elapsed = now.saturating_duration_since(self.created_at).as_secs_f32();
+        if elapsed <= self.hold_secs {
+            return 1.0;
+        }
+        if elapsed >= self.hold_secs + self.fade_secs {
+            return 0.0;
+        }
+        let t = ((elapsed - self.hold_secs) / self.fade_secs).clamp(0.0, 1.0);
+        const TRAIL_W: f32 = 0.34;
+        let u = u.clamp(0.0, 1.0);
+        let t_start = u * (1.0 - TRAIL_W);
+        let t_end = t_start + TRAIL_W;
+        if t <= t_start {
+            1.0
+        } else if t >= t_end {
+            0.0
+        } else {
+            let p = 1.0 - (t - t_start) / TRAIL_W;
+            (p * p * (3.0 - 2.0 * p)).clamp(0.0, 1.0)
         }
     }
 }
@@ -603,7 +644,7 @@ impl AppState {
     pub fn effective_width(&self) -> f32 {
         match self.tool {
             Tool::Highlighter => (self.pen_width * HIGHLIGHTER_WIDTH_MULT).clamp(8.0, 96.0),
-            Tool::Eraser => (self.pen_width * 2.2).clamp(12.0, 72.0),
+            Tool::Eraser => (self.pen_width * 2.8).clamp(14.0, 72.0),
             _ => self.pen_width,
         }
     }
@@ -781,9 +822,24 @@ impl AppState {
     }
 
     pub fn push_or_fade_item(&mut self, item: DrawableItem, hold_secs: f32, fade_secs: f32) -> bool {
+        self.push_or_fade_item_styled(item, hold_secs, fade_secs, FadeStyle::HeadToTail)
+    }
+
+    pub fn push_or_fade_item_styled(
+        &mut self,
+        item: DrawableItem,
+        hold_secs: f32,
+        fade_secs: f32,
+        fade_style: FadeStyle,
+    ) -> bool {
         if self.auto_fade_mode {
-            self.fading_items
-                .push(FadingItem::new(item, Instant::now(), hold_secs, fade_secs));
+            self.fading_items.push(FadingItem::with_style(
+                item,
+                Instant::now(),
+                hold_secs,
+                fade_secs,
+                fade_style,
+            ));
             true
         } else {
             self.push_item(item);

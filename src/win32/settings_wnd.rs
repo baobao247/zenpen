@@ -1,6 +1,7 @@
 use crate::config::{
-    AppConfig, HotkeyAction, HotkeySpec, Language, SpotlightStyle, Strings, ThemePalette,
-    ThemePreset, ToolbarOrientation, ACCENT_PRESETS, MOD_ALT_FLAG, MOD_CTRL_FLAG, MOD_SHIFT_FLAG,
+    AppConfig, FadeStyle, HotkeyAction, HotkeySpec, Language, SpotlightStyle, Strings,
+    ThemePalette, ThemePreset, ToolbarOrientation, ACCENT_PRESETS, MOD_ALT_FLAG, MOD_CTRL_FLAG,
+    MOD_SHIFT_FLAG,
 };
 use crate::renderer::canvas::render_rounded_rect;
 use crate::renderer::icons::{draw_icon, IconKind};
@@ -60,13 +61,16 @@ enum CtrlId {
     SpotColor(usize),
     ToggleRounded,
     ToggleAutoFadeMode,
+    FadeStyle(FadeStyle),
     ToggleNaturalPen,
+    ToggleTextBoldPill,
     Hotkey(HotkeyAction),
     ResetHotkeys,
     ToggleAutoCopy,
     ToggleStartup,
     CreateShortcuts,
     OpenShotsFolder,
+    ResetAllDefaults,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +91,7 @@ pub enum SettingsAction {
     StartupToggled(bool),
     CreateShortcuts,
     OpenShotsFolder,
+    ResetAllDefaults,
 }
 
 fn c_rgb(rgb: [u8; 3], a: u8) -> Color {
@@ -182,7 +187,7 @@ impl SettingsWindow {
             .map_err(|_| "register settings class failed")?;
         let s = dpi_scale.max(1.0);
         let width = (690.0 * s).round() as i32;
-        let height = (566.0 * s).round() as i32;
+        let height = (618.0 * s).round() as i32;
         let (sx, sy) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         let pos_x = ((sx - width) / 2).max(0);
         let pos_y = ((sy - height) / 2).max(0);
@@ -391,8 +396,20 @@ impl SettingsWindow {
                 self.render(cfg, conflicts);
                 SettingsAction::ConfigChanged
             }
+            CtrlId::FadeStyle(fs) => {
+                cfg.fade_style = fs;
+                self.render(cfg, conflicts);
+                SettingsAction::ConfigChanged
+            }
             CtrlId::ToggleNaturalPen => {
                 cfg.natural_pen_physics = !cfg.natural_pen_physics;
+                self.render(cfg, conflicts);
+                SettingsAction::ConfigChanged
+            }
+            CtrlId::ToggleTextBoldPill => {
+                let next = !(cfg.text_bold_default && cfg.text_pill_default);
+                cfg.text_bold_default = next;
+                cfg.text_pill_default = next;
                 self.render(cfg, conflicts);
                 SettingsAction::ConfigChanged
             }
@@ -420,6 +437,7 @@ impl SettingsWindow {
             }
             CtrlId::CreateShortcuts => SettingsAction::CreateShortcuts,
             CtrlId::OpenShotsFolder => SettingsAction::OpenShotsFolder,
+            CtrlId::ResetAllDefaults => SettingsAction::ResetAllDefaults,
         }
     }
 
@@ -602,7 +620,7 @@ impl SettingsWindow {
         // Version tag at bottom of rail.
         draw_text_onto_pixmap(
             &mut pm,
-            "betatest002 • Rust",
+            "betatest003 • Rust",
             18.0 * s,
             h - 28.0 * s,
             10.5 * s,
@@ -981,13 +999,51 @@ impl SettingsWindow {
             (cfg.countdown_minutes.saturating_sub(1) as f32) / 59.0,
             SliderKind::CountdownMinutes,
         );
-        y += 50.0 * s;
+        y += 46.0 * s;
+
+        draw_text_onto_pixmap_styled(pm, st.lbl_fade_style, x, y, 12.0 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
+        y += 18.0 * s;
+        let fw = (w - 8.0 * s) * 0.5;
+        self.draw_pill_btn(
+            pm,
+            theme,
+            x,
+            y,
+            fw,
+            28.0 * s,
+            st.fade_head_to_tail,
+            cfg.fade_style == FadeStyle::HeadToTail,
+            CtrlId::FadeStyle(FadeStyle::HeadToTail),
+        );
+        self.draw_pill_btn(
+            pm,
+            theme,
+            x + fw + 8.0 * s,
+            y,
+            fw,
+            28.0 * s,
+            st.fade_uniform,
+            cfg.fade_style == FadeStyle::Uniform,
+            CtrlId::FadeStyle(FadeStyle::Uniform),
+        );
+        y += 38.0 * s;
 
         self.draw_toggle_row(pm, theme, st.lbl_auto_fade_mode, x, y, w, cfg.auto_fade_mode, CtrlId::ToggleAutoFadeMode);
-        y += 48.0 * s;
+        y += 46.0 * s;
         self.draw_toggle_row(pm, theme, st.lbl_natural_pen, x, y, w, cfg.natural_pen_physics, CtrlId::ToggleNaturalPen);
-        y += 48.0 * s;
+        y += 46.0 * s;
         self.draw_toggle_row(pm, theme, st.lbl_rounded_rect, x, y, w, cfg.shape_rounded_rect, CtrlId::ToggleRounded);
+        y += 46.0 * s;
+        self.draw_toggle_row(
+            pm,
+            theme,
+            st.lbl_text_pill_bold,
+            x,
+            y,
+            w,
+            cfg.text_bold_default && cfg.text_pill_default,
+            CtrlId::ToggleTextBoldPill,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1104,6 +1160,14 @@ impl SettingsWindow {
         render_rounded_rect(pm, x, y, w - 130.0 * s, 34.0 * s, 8.0 * s, c_rgb(theme.surface, 220), Some((c_rgba(theme.border), 1.0)));
         draw_text_onto_pixmap(pm, &cfg.screenshot_dir, x + 12.0 * s, y + 9.0 * s, 11.5 * s, rgba_arr(theme.text, 230), "Segoe UI");
         self.draw_pill_btn(pm, theme, x + w - 120.0 * s, y, 120.0 * s, 34.0 * s, st.btn_open_folder, false, CtrlId::OpenShotsFolder);
+        y += 56.0 * s;
+
+        render_rounded_rect(pm, x, y, w, 1.0, 0.0, c_rgba(theme.border), None);
+        y += 22.0 * s;
+
+        draw_text_onto_pixmap_styled(pm, st.lbl_reset_all, x, y, 12.5 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
+        y += 24.0 * s;
+        self.draw_pill_btn(pm, theme, x, y, w, 36.0 * s, st.btn_reset_all, false, CtrlId::ResetAllDefaults);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1208,7 +1272,7 @@ impl SettingsWindow {
         id: CtrlId,
     ) {
         let s = self.dpi_scale;
-        let rh = 42.0 * s;
+        let rh = 40.0 * s;
         let hov = self.hover == Some(id);
         render_rounded_rect(
             pm,

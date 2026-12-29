@@ -1,12 +1,14 @@
 ================================================================
-   ZenPen (betatest002) — HƯỚNG DẪN NHANH / QUICK START GUIDE
+   ZenPen (betatest003) — HƯỚNG DẪN NHANH / QUICK START GUIDE
    Windows 10/11 (x64) • 100% Rust Native • Miễn phí • Nhẹ mượt
 ================================================================
 
 CÁCH CÀI ĐẶT / INSTALL:
 - Cách 1 (Nhanh nhất / Portable): Mở trực tiếp ZenPen.exe là dùng ngay!
-- Cách 2 (Có shortcut): Chạy Install_ZenPen.bat để cài vào máy và
-  tạo shortcut trên Desktop & Start Menu (không cần quyền Admin).
+- Cách 2 (Có shortcut): Chạy Install_ZenPen.bat để cài vào máy, tạo shortcut
+  Desktop & Start Menu và áp dụng cài đặt mặc định tối ưu (không cần Admin).
+- Đặt lại cài đặt gốc: Vào Cài đặt → Hệ thống → "Đặt lại toàn bộ về mặc định
+  tối ưu" hoặc chạy ZenPen.exe --reset-config.
 - Gỡ cài đặt / Uninstall: Chạy Uninstall_ZenPen.bat.
 
 PHÍM TẮT CHÍNH / DEFAULT HOTKEYS:
@@ -21,7 +23,8 @@ PHÍM TẮT CHÍNH / DEFAULT HOTKEYS:
                             • Con lăn chuột: chỉnh cỡ chữ | Kéo tiêu đề: di chuyển
   Ctrl+6                  : Bút laser tự mờ (đuôi sao chổi tan dần theo thời gian thực!)
   Ctrl+Shift+F            : BẬT/TẮT chế độ TỰ PHAI DẦN cho MỌI công cụ
-                            (Bút, Dạ quang, Mũi tên, Hình, Số 1-2-3, Gõ chữ!)
+                            (Mặc định: Phai từ ĐẦU → CUỐI mượt mà; đổi sang
+                            Phai đều trong Cài đặt → Công cụ!)
   Ctrl+7                  : Đổi nền Bảng (Trong suốt / Bảng trắng / Bảng đen)
   Ctrl+8                  : Vòng sáng chuột 60–144 FPS
                             (Chuột phải nút Vòng sáng: Halo / Stage / Kính lúp 2.2×)

@@ -153,6 +153,13 @@ impl SpotlightStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FadeStyle {
+    #[default]
+    HeadToTail,
+    Uniform,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeySpec {
     pub modifiers: u32,
@@ -430,6 +437,7 @@ pub struct AppConfig {
     pub spotlight_color: [u8; 4],
     pub shape_rounded_rect: bool,
     pub auto_fade_mode: bool,
+    pub fade_style: FadeStyle,
     pub auto_fade_hold_secs: f32,
     pub natural_pen_physics: bool,
     pub text_bold_default: bool,
@@ -446,25 +454,26 @@ impl Default for AppConfig {
             language: Language::Vi,
             orientation: ToolbarOrientation::Vertical,
             compact_mode: false,
-            toolbar_x: 24,
-            toolbar_y: 120,
+            toolbar_x: -1,
+            toolbar_y: -1,
             theme: ThemePreset::Obsidian,
             custom_accent: None,
-            toolbar_opacity: 0.93,
+            toolbar_opacity: 0.95,
             toolbar_scale: 1.0,
             spotlight_style: SpotlightStyle::Halo,
             magnifier_zoom: 2.2,
             countdown_minutes: 5,
-            fading_duration_secs: 2.5,
-            highlighter_opacity: 0.36,
-            spotlight_radius: 28.0,
-            spotlight_color: [250, 204, 21, 140],
+            fading_duration_secs: 2.0,
+            highlighter_opacity: 0.32,
+            spotlight_radius: 34.0,
+            spotlight_color: [250, 204, 21, 112],
             shape_rounded_rect: true,
             auto_fade_mode: false,
-            auto_fade_hold_secs: 1.8,
+            fade_style: FadeStyle::HeadToTail,
+            auto_fade_hold_secs: 1.4,
             natural_pen_physics: true,
-            text_bold_default: false,
-            text_pill_default: false,
+            text_bold_default: true,
+            text_pill_default: true,
             launch_at_startup: false,
             screenshot_dir: default_screenshot_dir().to_string_lossy().into_owned(),
             auto_copy_clipboard: true,
@@ -476,22 +485,22 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn sanitize(&mut self) {
         if !self.fading_duration_secs.is_finite() {
-            self.fading_duration_secs = 2.5;
+            self.fading_duration_secs = 2.0;
         }
         self.fading_duration_secs = self.fading_duration_secs.clamp(0.8, 10.0);
 
         if !self.highlighter_opacity.is_finite() {
-            self.highlighter_opacity = 0.36;
+            self.highlighter_opacity = 0.32;
         }
         self.highlighter_opacity = self.highlighter_opacity.clamp(0.15, 0.70);
 
         if !self.spotlight_radius.is_finite() {
-            self.spotlight_radius = 28.0;
+            self.spotlight_radius = 34.0;
         }
         self.spotlight_radius = self.spotlight_radius.clamp(16.0, 64.0);
 
         if !self.toolbar_opacity.is_finite() {
-            self.toolbar_opacity = 0.93;
+            self.toolbar_opacity = 0.95;
         }
         self.toolbar_opacity = self.toolbar_opacity.clamp(0.68, 1.0);
 
@@ -507,7 +516,7 @@ impl AppConfig {
         self.countdown_minutes = self.countdown_minutes.clamp(1, 60);
 
         if !self.auto_fade_hold_secs.is_finite() {
-            self.auto_fade_hold_secs = 1.8;
+            self.auto_fade_hold_secs = 1.4;
         }
         self.auto_fade_hold_secs = self.auto_fade_hold_secs.clamp(0.4, 8.0);
 
@@ -667,7 +676,11 @@ pub struct Strings {
     pub lbl_rounded_rect: &'static str,
     pub lbl_auto_fade_mode: &'static str,
     pub lbl_auto_fade_hold: &'static str,
+    pub lbl_fade_style: &'static str,
+    pub fade_head_to_tail: &'static str,
+    pub fade_uniform: &'static str,
     pub lbl_natural_pen: &'static str,
+    pub lbl_text_pill_bold: &'static str,
     pub lbl_hotkeys_hint: &'static str,
     pub lbl_press_key: &'static str,
     pub lbl_reset_hotkeys: &'static str,
@@ -678,6 +691,9 @@ pub struct Strings {
     pub btn_create_shortcuts: &'static str,
     pub lbl_shots_dir: &'static str,
     pub btn_open_folder: &'static str,
+    pub lbl_reset_all: &'static str,
+    pub btn_reset_all: &'static str,
+    pub toast_reset_all: &'static str,
     pub quick_colors_hint: &'static str,
     pub snip_hint: &'static str,
 }
@@ -716,7 +732,7 @@ impl Strings {
                 expand: "Mở thanh công cụ",
                 settings: "Cài đặt",
                 drag_hint: "Kéo để di chuyển",
-                tray_tooltip: "ZenPen betatest002 — Vẽ màn hình tối giản",
+                tray_tooltip: "ZenPen betatest003 — Vẽ màn hình tối giản",
                 tray_show_toolbar: "Hiện thanh công cụ",
                 tray_hide_toolbar: "Ẩn thanh (Ghost Mode)",
                 tray_cursor_mode: "Về chế độ Con trỏ (Esc)",
@@ -743,7 +759,7 @@ impl Strings {
                 toast_fade_on: "Chế độ tự phai dần: BẬT (Ctrl+Shift+F)",
                 toast_fade_off: "Chế độ tự phai dần: TẮT",
                 toast_mode_fade: "Tự phai",
-                toast_welcome: "ZenPen betatest002 sẵn sàng! Ctrl+1 vẽ • Ctrl+Shift+F tự phai • Ctrl+5 gõ chữ",
+                toast_welcome: "ZenPen betatest003 sẵn sàng! Ctrl+1 vẽ • Ctrl+Shift+F phai đầu→cuối • Ctrl+5 gõ chữ",
                 toast_timer_up: "Hết giờ thuyết trình!",
                 toast_page_fmt: "Trang",
                 toast_shortcuts_ok: "Đã tạo shortcut Desktop & Start Menu!",
@@ -782,7 +798,11 @@ impl Strings {
                 lbl_rounded_rect: "Bo góc mềm cho hình chữ nhật",
                 lbl_auto_fade_mode: "Chế độ tự phai cho mọi công cụ",
                 lbl_auto_fade_hold: "Giữ nét trước khi phai",
+                lbl_fade_style: "Kiểu tự phai dần",
+                fade_head_to_tail: "Đầu → cuối",
+                fade_uniform: "Phai đều",
                 lbl_natural_pen: "Nét mượt theo tốc độ chuột",
+                lbl_text_pill_bold: "Chữ đậm & nền thẻ mặc định (dễ đọc)",
                 lbl_hotkeys_hint: "Nhấp phím tắt để đổi • Esc hủy ghi",
                 lbl_press_key: "Nhấn phím...",
                 lbl_reset_hotkeys: "Khôi phục mặc định",
@@ -793,6 +813,9 @@ impl Strings {
                 btn_create_shortcuts: "Tạo shortcut Desktop & Start Menu",
                 lbl_shots_dir: "Thư mục lưu ảnh chụp",
                 btn_open_folder: "Mở thư mục",
+                lbl_reset_all: "Khôi phục cài đặt gốc",
+                btn_reset_all: "Đặt lại toàn bộ về mặc định tối ưu",
+                toast_reset_all: "Đã đặt lại toàn bộ cài đặt về mặc định tối ưu!",
                 quick_colors_hint: "Mẹo: Alt+1..6 đổi nhanh 6 màu đầu",
                 snip_hint: "Kéo chọn vùng • Enter toàn màn hình • Esc hủy",
             },
@@ -827,7 +850,7 @@ impl Strings {
                 expand: "Expand Toolbar",
                 settings: "Settings",
                 drag_hint: "Drag to move",
-                tray_tooltip: "ZenPen betatest002 — Minimal Screen Annotation",
+                tray_tooltip: "ZenPen betatest003 — Minimal Screen Annotation",
                 tray_show_toolbar: "Show Toolbar",
                 tray_hide_toolbar: "Hide Toolbar (Ghost Mode)",
                 tray_cursor_mode: "Cursor Mode (Esc)",
@@ -854,7 +877,7 @@ impl Strings {
                 toast_fade_on: "Auto-Fade Mode: ON (Ctrl+Shift+F)",
                 toast_fade_off: "Auto-Fade Mode: OFF",
                 toast_mode_fade: "Auto-Fade",
-                toast_welcome: "ZenPen betatest002 ready! Ctrl+1 draw • Ctrl+Shift+F auto-fade • Ctrl+5 text",
+                toast_welcome: "ZenPen betatest003 ready! Ctrl+1 draw • Ctrl+Shift+F head→tail fade • Ctrl+5 text",
                 toast_timer_up: "Time's up!",
                 toast_page_fmt: "Page",
                 toast_shortcuts_ok: "Created Desktop & Start Menu shortcuts!",
@@ -893,7 +916,11 @@ impl Strings {
                 lbl_rounded_rect: "Rounded corners on rectangles",
                 lbl_auto_fade_mode: "Auto-fade ink for all tools",
                 lbl_auto_fade_hold: "Hold duration before fade",
+                lbl_fade_style: "Auto-Fade Style",
+                fade_head_to_tail: "Head → Tail",
+                fade_uniform: "Uniform",
                 lbl_natural_pen: "Velocity-sensitive natural ink",
+                lbl_text_pill_bold: "Bold & pill badge text by default",
                 lbl_hotkeys_hint: "Click a shortcut to rebind • Esc cancels",
                 lbl_press_key: "Press keys...",
                 lbl_reset_hotkeys: "Reset Defaults",
@@ -904,6 +931,9 @@ impl Strings {
                 btn_create_shortcuts: "Create Desktop & Start Menu Shortcuts",
                 lbl_shots_dir: "Screenshot Directory",
                 btn_open_folder: "Open Folder",
+                lbl_reset_all: "Restore Default Setup",
+                btn_reset_all: "Reset All Settings to Optimal Defaults",
+                toast_reset_all: "Restored all settings to optimal defaults!",
                 quick_colors_hint: "Tip: Alt+1..6 switches top 6 colors",
                 snip_hint: "Drag region • Enter full screen • Esc cancel",
             },

@@ -35,11 +35,42 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    PostQuitMessage, TranslateMessage, HWND_MESSAGE, MSG, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
+    GetSystemMetrics, PostQuitMessage, TranslateMessage, HWND_MESSAGE, MSG, SM_CXSCREEN,
+    SM_CYSCREEN, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
 };
 
 const MSG_CLASS: &str = "ZenPen_MessageHost";
-const UNIVERSAL_FADE_OUT_SECS: f32 = 1.25;
+const UNIVERSAL_FADE_OUT_SECS: f32 = 1.65;
+
+fn default_toolbar_position(
+    vscreen: VirtualScreen,
+    dpi_scale: f32,
+    scale: f32,
+    orient: ToolbarOrientation,
+) -> (i32, i32) {
+    let (primary_w, primary_h) = unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN).max(vscreen.width.min(640));
+        let h = GetSystemMetrics(SM_CYSCREEN).max(vscreen.height.min(480));
+        (w, h)
+    };
+    let s = dpi_scale.max(1.0);
+    let margin = (16.0 * s).round() as i32;
+    let (est_w, est_h) = match orient {
+        ToolbarOrientation::Vertical => (
+            (46.0 * s * scale).round() as i32,
+            (520.0 * s * scale).round() as i32,
+        ),
+        ToolbarOrientation::Horizontal => (
+            (520.0 * s * scale).round() as i32,
+            (46.0 * s * scale).round() as i32,
+        ),
+    };
+    let (raw_x, raw_y) = match orient {
+        ToolbarOrientation::Vertical => (primary_w - est_w - margin, ((primary_h - est_h) / 2).max(margin)),
+        ToolbarOrientation::Horizontal => (((primary_w - est_w) / 2).max(margin), margin),
+    };
+    vscreen.clamp_window_pos(raw_x, raw_y, est_w, est_h)
+}
 
 thread_local! {
     static APP_INSTANCE: RefCell<Option<AppController>> = const { RefCell::new(None) };
@@ -203,12 +234,24 @@ impl AppController {
 
         let renderer = CanvasRenderer::new(vscreen.width as u32, vscreen.height as u32);
         let canvas = CanvasWindow::new(vscreen)?;
-        let (tx, ty) = vscreen.clamp_window_pos(
-            config.toolbar_x,
-            config.toolbar_y,
-            (48.0 * dpi_scale) as i32,
-            (420.0 * dpi_scale) as i32,
-        );
+        let (tx, ty) = if config.toolbar_x < 0 || config.toolbar_y < 0 {
+            let pos = default_toolbar_position(
+                vscreen,
+                dpi_scale,
+                config.toolbar_scale,
+                config.orientation,
+            );
+            config.toolbar_x = pos.0;
+            config.toolbar_y = pos.1;
+            pos
+        } else {
+            vscreen.clamp_window_pos(
+                config.toolbar_x,
+                config.toolbar_y,
+                (48.0 * dpi_scale) as i32,
+                (420.0 * dpi_scale) as i32,
+            )
+        };
         let toolbar = ToolbarWindow::new(tx, ty, dpi_scale)?;
         let spotlight = SpotlightWindow::new(
             config.spotlight_radius,
@@ -334,10 +377,11 @@ impl AppController {
 
     fn commit_item(&mut self, item: DrawableItem) -> BoundingBox {
         let bb = item.bounds();
-        let faded = self.state.push_or_fade_item(
+        let faded = self.state.push_or_fade_item_styled(
             item,
             self.config.auto_fade_hold_secs,
             UNIVERSAL_FADE_OUT_SECS,
+            self.config.fade_style,
         );
         if faded {
             self.ensure_anim_timer();
@@ -1674,6 +1718,43 @@ impl AppController {
                 self.show_toast(msg);
             }
             SettingsAction::OpenShotsFolder => self.open_screenshots_folder(),
+            SettingsAction::ResetAllDefaults => {
+                let startup = shortcuts::is_windows_startup_enabled();
+                self.config = AppConfig::default();
+                self.config.launch_at_startup = startup;
+                let (tx, ty) = default_toolbar_position(
+                    self.vscreen,
+                    self.dpi_scale,
+                    self.config.toolbar_scale,
+                    self.config.orientation,
+                );
+                self.config.toolbar_x = tx;
+                self.config.toolbar_y = ty;
+                self.toolbar.pos_x = tx;
+                self.toolbar.pos_y = ty;
+                self.state.auto_fade_mode = self.config.auto_fade_mode;
+                self.state.set_brush_width(PRESET_WIDTHS[1]);
+                self.hotkeys.register_all(self.msg_hwnd, &self.config.hotkeys);
+                self.tray.update_language(self.config.language);
+                self.spotlight.update_style(
+                    self.config.spotlight_radius,
+                    self.config.magnifier_zoom,
+                    self.config.spotlight_color,
+                    self.config.spotlight_style,
+                    self.dpi_scale,
+                );
+                if !self.timer.running && !self.timer.visible {
+                    self.timer.remaining_secs = self.config.countdown_minutes.saturating_mul(60);
+                }
+                let _ = self.config.save();
+                if let Some(ref mut dlg) = self.settings {
+                    dlg.render(&self.config, &self.hotkeys.conflicts);
+                }
+                self.renderer.invalidate_static();
+                self.render_toolbar();
+                let msg = self.strings().toast_reset_all;
+                self.show_toast(msg);
+            }
         }
     }
 

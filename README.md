@@ -1,29 +1,42 @@
-# ZenPen (`betatest002`)
+# ZenPen (`betatest003`)
 
-[![Release](https://img.shields.io/badge/release-betatest002-38bdf8?style=flat-square)](https://github.com/baobao247/zenpen/releases/tag/betatest002)
+[![Release](https://img.shields.io/badge/release-betatest003-38bdf8?style=flat-square)](https://github.com/baobao247/zenpen/releases/tag/betatest003)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0f172a?style=flat-square)](https://github.com/baobao247/zenpen)
 [![Built with Rust](https://img.shields.io/badge/built%20with-100%25%20Pure%20Rust-f97316?style=flat-square)](https://www.rust-lang.org/)
 
 Phần mềm vẽ, đánh dấu & thuyết trình trực tiếp trên màn hình **Windows 10/11**, tối giản, siêu nhẹ (**~1.4 MB**), viết bằng **100% Rust thuần** (`tiny-skia` + Win32 native + GDI+), lấy cảm hứng từ **Epic Pen (Basic + Pro)** và **ppInk / ScreenBrush**.
 
-> **[Tải ngay ZenPen `betatest002` tại GitHub Releases](https://github.com/baobao247/zenpen/releases/tag/betatest002)**
+> **[Tải ngay ZenPen `betatest003` tại GitHub Releases](https://github.com/baobao247/zenpen/releases/tag/betatest003)**
 
 ---
 
 ## Cài đặt dễ dàng (Không cần quyền Admin)
 
 ### Cách 1 — Chạy ngay (Portable 1 file duy nhất)
-1. Tải `ZenPen.exe` từ trang [Releases](https://github.com/baobao247/zenpen/releases/tag/betatest002).
+1. Tải `ZenPen.exe` từ trang [Releases](https://github.com/baobao247/zenpen/releases/tag/betatest003).
 2. Nhấp đúp `ZenPen.exe` là dùng ngay (icon đã nhúng sẵn trong `.exe`, không cần DLL hay Visual C++).
 
 ### Cách 2 — Cài đặt chuẩn kèm Shortcut Desktop & Start Menu
-1. Tải `ZenPen-betatest002-Windows-x64.zip` và giải nén.
-2. Chạy **`Install_ZenPen.bat`** — tự cài vào `%LOCALAPPDATA%\ZenPen\`, tạo shortcut **Desktop & Start Menu** và mở app ngay!
+1. Tải `ZenPen-betatest003-Windows-x64.zip` và giải nén.
+2. Chạy **`Install_ZenPen.bat`** — tự cài vào `%LOCALAPPDATA%\ZenPen\`, tạo shortcut **Desktop & Start Menu**, áp dụng cấu hình mặc định tối ưu và mở app ngay!
 3. Muốn gỡ? Chạy **`Uninstall_ZenPen.bat`**.
+4. Muốn đưa mọi cài đặt về mặc định tối ưu? Mở **Cài đặt → Hệ thống → Đặt lại toàn bộ về mặc định tối ưu** (hoặc chạy `ZenPen.exe --reset-config`).
 
 ---
 
-## Điểm mới nổi bật trong `betatest002`
+## Điểm mới nổi bật trong `betatest003`
+
+- **Chế độ Tự phai từ đầu tới cuối (`Head → Tail`, mặc định mới!):** Khi bật `Ctrl+Shift+F`, nét bút vẽ, dạ quang, mũi tên, hình khối và chữ sẽ **tan mờ dần từ điểm đầu chạy tới điểm cuối** (giống vệt sao chổi/cọ mực bay hơi, không hề bị cục/hạt ở điểm nối grâce max-coverage alpha mask & không chồng màu dạ quang). Có thể chuyển nhanh giữa **`Đầu → cuối`** và **`Phai đều`** ngay trong **Cài đặt → Công cụ**.
+- **Bộ cài đặt mặc định tối ưu hóa ngay khi mở app:**
+  - **Tự neo thanh công cụ bên mép phải màn hình**, căn giữa theo chiều dọc (không còn đè lên sidebar VS Code / trình duyệt như bên trái).
+  - **Nét bút chuẩn DPI 100–125%:** `[2.5, 4.5, 9.0, 16.0]` (mặc định `4.5px`, dạ quang rộng `3.2×`, tẩy `2.8×`) cho chữ viết và gạch chân thanh mảnh sắc nét.
+  - **Vòng sáng Halo dịu mắt hơn:** bán kính `34px`, độ trong suốt nhẹ (`alpha 112`) không che khuất chữ bên dưới.
+  - **Gõ chữ Studio mặc định In đậm + Nền thẻ Pill mờ** giúp dễ đọc tức thì trên cả nền sáng lẫn tối; **Dạ quang `32%`**, **Độ mờ thanh `95%`**, **Giữ nét tự phai `1.4s`**, **Laser `2.0s`**.
+  - **Nút Khôi phục toàn bộ cài đặt mặc định tối ưu** trong **Cài đặt → Hệ thống** & cờ CLI `--reset-config` + nâng cấp `Install_ZenPen.bat`.
+
+---
+
+## Tính năng nổi bật kế thừa từ `betatest002`
 
 - **Công cụ Gõ chữ Studio hoàn toàn mới (`Ctrl+5`):** Thay thế hoàn toàn ô nhập ẩn cũ bằng **cửa sổ editor nổi bo góc Windows 11** riêng biệt — tương thích **100% EVKey / UniKey Tiếng Việt**, con trỏ nhấp nháy rõ nét, kéo di chuyển trước khi dán, tự giãn kích thước theo nội dung, hỗ trợ **nhiều dòng (`Shift+Enter`)**, **In đậm (`Ctrl+B`)**, **Nền tag pill frosted (`Ctrl+P`)**, **lăn chuột đổi cỡ chữ (`14–72px`)** và đổ bóng chống chìm chữ trên mọi nền!
 - **Chế độ Vẽ tự phai dần toàn năng (`Ctrl+Shift+F`):** Bật 1 lần là **MỌI công cụ** (Bút vẽ, Dạ quang, Mũi tên, Hình chữ nhật/Ellipse, Số bước 1-2-3, Gõ chữ) đều tự giữ nét rõ ràng theo thời gian tùy chỉnh (`0.4s–8s`) rồi **tan mờ mượt mà** — có nút chip **`Phai`** ngay trong Popout, chấm vàng báo hiệu trên icon công cụ & thanh trạng thái gọn!
