@@ -388,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "zenpen"
-version = "2.0.0-betatest001"
+version = "2.0.0-betatest002"
 dependencies = [
  "png",
  "serde",

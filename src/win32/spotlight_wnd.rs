@@ -618,6 +618,15 @@ impl SpotlightWindow {
         }
     }
 
+    pub fn set_virtual_screen(&mut self, vscreen: VirtualScreen) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.vscreen = vscreen;
+            st.dirty_graphic = true;
+            cvar.notify_all();
+        }
+    }
+
     pub fn hide_temporarily(&self) {
         let (lock, cvar) = &*self.shared;
         if let Ok(mut st) = lock.lock() {

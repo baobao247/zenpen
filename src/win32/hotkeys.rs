@@ -9,6 +9,7 @@ pub const PAGE_PREV_ID: i32 = 201;
 pub const PAGE_NEXT_ID: i32 = 202;
 pub const TIMER_TOGGLE_ID: i32 = 203;
 pub const TIMER_RESET_ID: i32 = 204;
+pub const AUTO_FADE_TOGGLE_ID: i32 = 205;
 
 const VK_LEFT: u32 = 0x25;
 const VK_RIGHT: u32 = 0x27;
@@ -79,6 +80,12 @@ impl HotkeyManager {
                 MOD_CTRL_FLAG | MOD_ALT_FLAG | MOD_SHIFT_FLAG | MOD_NOREPEAT_FLAG,
                 b'T' as u32,
             );
+            RegisterHotKey(
+                hwnd,
+                AUTO_FADE_TOGGLE_ID,
+                MOD_CTRL_FLAG | MOD_SHIFT_FLAG | MOD_NOREPEAT_FLAG,
+                b'F' as u32,
+            );
         }
     }
 
@@ -94,7 +101,13 @@ impl HotkeyManager {
                 UnregisterHotKey(hwnd, QUICK_COLOR_BASE_ID + i as i32);
             }
         }
-        for id in [PAGE_PREV_ID, PAGE_NEXT_ID, TIMER_TOGGLE_ID, TIMER_RESET_ID] {
+        for id in [
+            PAGE_PREV_ID,
+            PAGE_NEXT_ID,
+            TIMER_TOGGLE_ID,
+            TIMER_RESET_ID,
+            AUTO_FADE_TOGGLE_ID,
+        ] {
             unsafe {
                 UnregisterHotKey(hwnd, id);
             }

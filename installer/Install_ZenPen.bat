@@ -1,8 +1,8 @@
 @echo off
 chcp 65001 >nul
-title Cai dat ZenPen betatest001
+title Cai dat ZenPen betatest002
 echo ============================================
-echo   ZenPen betatest001 - User Installer
+echo   ZenPen betatest002 - User Installer
 echo   Khong can quyen Admin / Zero Admin needed
 echo ============================================
 echo.

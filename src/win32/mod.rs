@@ -5,6 +5,7 @@ pub mod screenshot;
 pub mod settings_wnd;
 pub mod shortcuts;
 pub mod spotlight_wnd;
+pub mod text_editor_wnd;
 pub mod toolbar_wnd;
 pub mod tray;
 

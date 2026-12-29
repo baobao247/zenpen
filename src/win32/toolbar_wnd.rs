@@ -73,6 +73,7 @@ pub enum PopoutItem {
     StepStamp,
     ToggleFill,
     ToggleDash,
+    ToggleAutoFade,
     ResetStep,
 }
 
@@ -828,6 +829,29 @@ impl ToolbarWindow {
 
             let draw_sz = if compact { 20.0 * s } else { isz };
             draw_icon(&mut pm, kind, cx_i, cy_i, draw_sz, fg);
+
+            // Subtle amber indicator dot on the active drawing tool when Universal Auto-Fade is ON.
+            if state.auto_fade_mode
+                && is_active
+                && matches!(
+                    hit.slot,
+                    ToolbarSlot::Pen
+                        | ToolbarSlot::Highlighter
+                        | ToolbarSlot::Shape
+                        | ToolbarSlot::Text
+                )
+            {
+                let mut dot = PathBuilder::new();
+                dot.push_circle(hit.x + hit.w - 6.0 * s, hit.y + 6.0 * s, 2.7 * s);
+                if let Some(dp) = dot.finish() {
+                    let mut dp_paint = Paint {
+                        anti_alias: true,
+                        ..Paint::default()
+                    };
+                    dp_paint.set_color_rgba8(251, 191, 36, 255);
+                    pm.fill_path(&dp, &dp_paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
         }
 
         self.surface.upload_rgba_full(pm.data());
@@ -852,7 +876,7 @@ impl ToolbarWindow {
         let cols = 4usize;
         let rows = 3usize;
 
-        let inner_w = (cols as f32 * swatch + (cols - 1) as f32 * gap).max(158.0 * s);
+        let inner_w = (cols as f32 * swatch + (cols - 1) as f32 * gap).max(176.0 * s);
         let w = (inner_w + pad * 2.0).ceil() as i32;
         let color_block_h = rows as f32 * swatch + (rows - 1) as f32 * gap;
         let size_row_y = pad + color_block_h + 12.0 * s;
@@ -1043,10 +1067,10 @@ impl ToolbarWindow {
             });
         }
 
-        // Compact style chips row: Fill/Outline | Dash/Solid | Reset Step #1.
-        let chip_gap = 5.0 * s;
-        let chip_w = (inner_w - chip_gap * 2.0) / 3.0;
-        let chips: [(PopoutItem, &str, bool); 3] = [
+        // Compact style chips row: Fill/Outline | Dash/Solid | Auto-Fade | Reset Step #1.
+        let chip_gap = 4.0 * s;
+        let chip_w = (inner_w - chip_gap * 3.0) / 4.0;
+        let chips: [(PopoutItem, &str, bool); 4] = [
             (
                 PopoutItem::ToggleFill,
                 if state.shape_style.filled {
@@ -1064,6 +1088,11 @@ impl ToolbarWindow {
                     strings.shape_solid
                 },
                 state.shape_style.dashed,
+            ),
+            (
+                PopoutItem::ToggleAutoFade,
+                strings.chip_fade,
+                state.auto_fade_mode,
             ),
             (PopoutItem::ResetStep, strings.step_reset, false),
         ];

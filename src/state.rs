@@ -251,6 +251,8 @@ pub enum DrawableItem {
         text: String,
         color: [u8; 3],
         font_size: f32,
+        bold: bool,
+        has_pill: bool,
         bounds: BoundingBox,
     },
 }
@@ -321,6 +323,32 @@ impl DrawableItem {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_text_styled(
+        x: f32,
+        y: f32,
+        text: String,
+        color: [u8; 3],
+        font_size: f32,
+        bold: bool,
+        has_pill: bool,
+        measured_w: f32,
+        measured_h: f32,
+    ) -> Self {
+        let pad = if has_pill { 16.0 } else { 8.0 };
+        let bounds = BoundingBox::from_rect(x, y, x + measured_w, y + measured_h, pad);
+        Self::Text {
+            x,
+            y,
+            text,
+            color,
+            font_size,
+            bold,
+            has_pill,
+            bounds,
+        }
+    }
+
     pub fn new_text(
         x: f32,
         y: f32,
@@ -330,15 +358,7 @@ impl DrawableItem {
         measured_w: f32,
         measured_h: f32,
     ) -> Self {
-        let bounds = BoundingBox::from_rect(x, y, x + measured_w, y + measured_h, 6.0);
-        Self::Text {
-            x,
-            y,
-            text,
-            color,
-            font_size,
-            bounds,
-        }
+        Self::new_text_styled(x, y, text, color, font_size, false, false, measured_w, measured_h)
     }
 
     pub fn bounds(&self) -> BoundingBox {
@@ -354,6 +374,7 @@ impl DrawableItem {
 #[derive(Debug, Clone)]
 pub struct FadingStroke {
     pub points: Vec<StrokePoint>,
+    pub point_times: Vec<Instant>,
     pub color: [u8; 3],
     pub width: f32,
     pub created_at: Instant,
@@ -369,10 +390,29 @@ impl FadingStroke {
         created_at: Instant,
         duration_secs: f32,
     ) -> Self {
+        let n = points.len();
+        Self::from_timed_points(
+            points,
+            vec![created_at; n],
+            color,
+            width,
+            duration_secs,
+        )
+    }
+
+    pub fn from_timed_points(
+        points: Vec<StrokePoint>,
+        point_times: Vec<Instant>,
+        color: [u8; 3],
+        width: f32,
+        duration_secs: f32,
+    ) -> Self {
+        let created_at = point_times.last().copied().unwrap_or_else(Instant::now);
         let pad = width * 2.8 + 12.0;
         let bounds = BoundingBox::from_points(&points, pad);
         Self {
             points,
+            point_times,
             color,
             width,
             created_at,
@@ -381,14 +421,60 @@ impl FadingStroke {
         }
     }
 
-    /// Returns smooth opacity in 0.0..=1.0, or 0.0 once expired.
+    /// Returns smooth opacity in 0.0..=1.0 for the newest point, or 0.0 once expired.
     pub fn alpha_at(&self, now: Instant) -> f32 {
-        let elapsed = now.saturating_duration_since(self.created_at).as_secs_f32();
+        let latest = self.point_times.last().copied().unwrap_or(self.created_at);
+        let elapsed = now.saturating_duration_since(latest).as_secs_f32();
         if elapsed >= self.duration_secs {
             0.0
         } else {
             let t = 1.0 - (elapsed / self.duration_secs);
             t.powf(1.45).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Returns smooth opacity for an individual point index (enables real-time comet tail fade!).
+    pub fn point_alpha_at(&self, idx: usize, now: Instant) -> f32 {
+        let pt_time = self.point_times.get(idx).copied().unwrap_or(self.created_at);
+        let elapsed = now.saturating_duration_since(pt_time).as_secs_f32();
+        if elapsed >= self.duration_secs {
+            0.0
+        } else {
+            let t = 1.0 - (elapsed / self.duration_secs);
+            t.powf(1.45).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Universal auto-fading annotation (works for Pen, Highlighter, Shapes, Arrows, Step Badges, AND Text!).
+#[derive(Debug, Clone)]
+pub struct FadingItem {
+    pub item: DrawableItem,
+    pub created_at: Instant,
+    pub hold_secs: f32,
+    pub fade_secs: f32,
+}
+
+impl FadingItem {
+    pub fn new(item: DrawableItem, created_at: Instant, hold_secs: f32, fade_secs: f32) -> Self {
+        Self {
+            item,
+            created_at,
+            hold_secs: hold_secs.max(0.2),
+            fade_secs: fade_secs.max(0.3),
+        }
+    }
+
+    /// Stays at full `1.0` during `hold_secs`, then smoothly decays to `0.0` over `fade_secs`.
+    pub fn alpha_at(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.created_at).as_secs_f32();
+        if elapsed <= self.hold_secs {
+            1.0
+        } else if elapsed >= self.hold_secs + self.fade_secs {
+            0.0
+        } else {
+            let t = 1.0 - ((elapsed - self.hold_secs) / self.fade_secs);
+            t.powf(1.4).clamp(0.0, 1.0)
         }
     }
 }
@@ -421,9 +507,11 @@ pub struct AppState {
     pub ink_hidden: bool,
     pub spotlight_enabled: bool,
     pub ghost_mode: bool,
+    pub auto_fade_mode: bool,
     pub active_page: usize,
     pub items: Vec<DrawableItem>,
     pub fading_strokes: Vec<FadingStroke>,
+    pub fading_items: Vec<FadingItem>,
     undo_stack: Vec<HistoryAction>,
     redo_stack: Vec<HistoryAction>,
     pages: [CanvasPage; 3],
@@ -450,9 +538,11 @@ impl AppState {
             ink_hidden: false,
             spotlight_enabled: false,
             ghost_mode: false,
+            auto_fade_mode: false,
             active_page: 0,
             items: Vec::new(),
             fading_strokes: Vec::new(),
+            fading_items: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pages: [
@@ -686,6 +776,18 @@ impl AppState {
 
     pub fn prune_fading_strokes(&mut self, now: Instant) -> bool {
         self.fading_strokes.retain(|s| s.alpha_at(now) > 0.005);
-        !self.fading_strokes.is_empty()
+        self.fading_items.retain(|f| f.alpha_at(now) > 0.005);
+        !self.fading_strokes.is_empty() || !self.fading_items.is_empty()
+    }
+
+    pub fn push_or_fade_item(&mut self, item: DrawableItem, hold_secs: f32, fade_secs: f32) -> bool {
+        if self.auto_fade_mode {
+            self.fading_items
+                .push(FadingItem::new(item, Instant::now(), hold_secs, fade_secs));
+            true
+        } else {
+            self.push_item(item);
+            false
+        }
     }
 }

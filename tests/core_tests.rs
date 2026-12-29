@@ -479,3 +479,97 @@ fn test_betatest001_config_magnifier_and_timer() {
     assert_eq!(SpotlightStyle::Magnifier.next(), SpotlightStyle::Halo);
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn test_universal_auto_fade_item_lifecycle() {
+    use zenpen::state::FadingItem;
+    let t0 = Instant::now();
+    let item = DrawableItem::new_shape(
+        ShapeKind::Arrow,
+        (10.0, 10.0),
+        (120.0, 40.0),
+        [56, 189, 248],
+        4.0,
+    );
+    let fi = FadingItem::new(item, t0, 1.5, 1.0);
+    assert!((fi.alpha_at(t0 + Duration::from_millis(500)) - 1.0).abs() < 0.001);
+    let mid = fi.alpha_at(t0 + Duration::from_millis(2000));
+    assert!(mid > 0.1 && mid < 0.9, "expected mid fade alpha, got {mid}");
+    assert_eq!(fi.alpha_at(t0 + Duration::from_millis(2600)), 0.0);
+
+    let mut state = AppState::new();
+    state.auto_fade_mode = true;
+    let badge = DrawableItem::new_step_badge(50.0, 50.0, 1, [255, 59, 92], 16.0);
+    assert!(state.push_or_fade_item(badge, 1.0, 1.0));
+    assert_eq!(state.items.len(), 0);
+    assert_eq!(state.fading_items.len(), 1);
+    assert!(!state.prune_fading_strokes(Instant::now() + Duration::from_secs(5)));
+    assert!(state.fading_items.is_empty());
+}
+
+#[test]
+fn test_timed_laser_comet_tail_aging() {
+    let t0 = Instant::now();
+    let pts = vec![
+        StrokePoint::new(0.0, 0.0, 1.0),
+        StrokePoint::new(50.0, 0.0, 1.0),
+        StrokePoint::new(100.0, 0.0, 1.0),
+    ];
+    let times = vec![
+        t0,
+        t0 + Duration::from_millis(800),
+        t0 + Duration::from_millis(1600),
+    ];
+    let fs = FadingStroke::from_timed_points(pts, times, [255, 60, 60], 5.0, 1.5);
+    let check_now = t0 + Duration::from_millis(1700);
+    assert_eq!(fs.point_alpha_at(0, check_now), 0.0);
+    assert!(fs.point_alpha_at(1, check_now) > 0.1);
+    assert!(fs.point_alpha_at(2, check_now) > fs.point_alpha_at(1, check_now));
+    assert!(fs.alpha_at(check_now) > 0.8);
+}
+
+#[test]
+fn test_multiline_vietnamese_text_with_bold_and_pill() {
+    use zenpen::renderer::text::{draw_multiline_text_styled, measure_multiline_text};
+    let _guard = GdiPlusGuard::init().expect("GdiPlus init");
+    let (single_w, single_h) = measure_multiline_text("Xin chào", 24.0, "Segoe UI", true);
+    let (multi_w, multi_h) = measure_multiline_text("Xin chào\nTiếng Việt ệ ữ ắ", 24.0, "Segoe UI", true);
+    assert!(multi_h > single_h * 1.8, "multiline height too small: {multi_h} vs {single_h}");
+    assert!(multi_w >= single_w);
+
+    let mut pm = Pixmap::new(420, 140).unwrap();
+    draw_multiline_text_styled(
+        &mut pm,
+        "Dòng 1: Đậm\nDòng 2: Tiếng Việt",
+        24.0,
+        24.0,
+        24.0,
+        [248, 250, 252, 255],
+        "Segoe UI",
+        true,
+        true,
+    );
+    let lit = pm.data().as_chunks::<4>().0.iter().filter(|p| p[3] > 180).count();
+    assert!(lit > 3000, "expected rendered pill + text pixels, got {lit}");
+}
+
+#[test]
+fn test_betatest002_config_fields() {
+    let tmp = std::env::temp_dir().join("zenpen_test_betatest002.toml");
+    let cfg = AppConfig {
+        auto_fade_mode: true,
+        auto_fade_hold_secs: 3.2,
+        natural_pen_physics: false,
+        text_bold_default: true,
+        text_pill_default: true,
+        ..AppConfig::default()
+    };
+    cfg.save_to(&tmp).expect("save");
+    let loaded = AppConfig::load_from(&tmp);
+    assert!(loaded.auto_fade_mode);
+    assert!((loaded.auto_fade_hold_secs - 3.2).abs() < 0.01);
+    assert!(!loaded.natural_pen_physics);
+    assert!(loaded.text_bold_default);
+    assert!(loaded.text_pill_default);
+    let _ = std::fs::remove_file(&tmp);
+}

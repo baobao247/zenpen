@@ -394,3 +394,96 @@ pub fn draw_text_onto_pixmap_styled(
 
     (mw, mh)
 }
+
+/// Measures a multi-line Unicode string (split on `\n`).
+pub fn measure_multiline_text(text: &str, font_size: f32, font_name: &str, bold: bool) -> (f32, f32) {
+    let line_h = (font_size * 1.28).ceil();
+    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    if lines.is_empty() {
+        return (0.0, line_h);
+    }
+    let mut max_w = 4.0f32;
+    for line in &lines {
+        if !line.is_empty() {
+            let (lw, _) = measure_text_styled(line, font_size, font_name, bold);
+            max_w = max_w.max(lw);
+        }
+    }
+    (max_w.ceil(), (lines.len() as f32 * line_h).ceil())
+}
+
+/// Renders crisp multi-line Vietnamese text with either a sleek translucent tag pill backdrop
+/// or a subtle drop shadow for maximum readability over any wallpaper or webpage.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_multiline_text_styled(
+    pixmap: &mut Pixmap,
+    text: &str,
+    x: f32,
+    y: f32,
+    font_size: f32,
+    color: [u8; 4],
+    font_name: &str,
+    bold: bool,
+    has_pill: bool,
+) -> (f32, f32) {
+    if text.is_empty() || color[3] == 0 {
+        return (0.0, 0.0);
+    }
+    let line_h = (font_size * 1.28).ceil();
+    let (mw, mh) = measure_multiline_text(text, font_size, font_name, bold);
+    let luma = 0.299 * color[0] as f32 + 0.587 * color[1] as f32 + 0.114 * color[2] as f32;
+
+    if has_pill {
+        let pad_x = (font_size * 0.45).clamp(8.0, 18.0);
+        let pad_y = (font_size * 0.25).clamp(5.0, 12.0);
+        let (bg, border) = if luma > 135.0 {
+            (
+                tiny_skia::Color::from_rgba8(16, 19, 27, 224),
+                tiny_skia::Color::from_rgba8(255, 255, 255, 42),
+            )
+        } else {
+            (
+                tiny_skia::Color::from_rgba8(248, 250, 252, 232),
+                tiny_skia::Color::from_rgba8(15, 23, 42, 34),
+            )
+        };
+        crate::renderer::canvas::render_rounded_rect(
+            pixmap,
+            x - pad_x,
+            y - pad_y,
+            mw + pad_x * 2.0,
+            mh + pad_y * 2.0,
+            (font_size * 0.36).clamp(7.0, 14.0),
+            bg,
+            Some((border, 1.0)),
+        );
+    }
+
+    let shadow_color = if luma > 135.0 {
+        [0, 0, 0, ((color[3] as f32) * 0.55) as u8]
+    } else {
+        [255, 255, 255, ((color[3] as f32) * 0.55) as u8]
+    };
+
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let ly = y + idx as f32 * line_h;
+        if !has_pill && color[3] >= 40 {
+            draw_text_onto_pixmap_styled(
+                pixmap,
+                line,
+                x + 1.2,
+                ly + 1.2,
+                font_size,
+                shadow_color,
+                font_name,
+                bold,
+            );
+        }
+        draw_text_onto_pixmap_styled(pixmap, line, x, ly, font_size, color, font_name, bold);
+    }
+    (mw, mh)
+}

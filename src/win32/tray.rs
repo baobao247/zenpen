@@ -32,6 +32,7 @@ pub const MENU_EXIT: usize = 109;
 pub const MENU_PAGE_NEXT: usize = 110;
 pub const MENU_TIMER_TOGGLE: usize = 111;
 pub const MENU_TIMER_RESET: usize = 112;
+pub const MENU_AUTO_FADE: usize = 113;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -194,6 +195,7 @@ impl TrayIcon {
         lang: Language,
         ghost_mode: bool,
         ink_hidden: bool,
+        auto_fade_mode: bool,
     ) -> usize {
         let st = Strings::for_lang(lang);
         unsafe {
@@ -228,6 +230,11 @@ impl TrayIcon {
             add(MENU_CLEAR, st.tray_clear, MF_STRING);
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
             add(MENU_PAGE_NEXT, st.tray_page_next, MF_STRING);
+            add(
+                MENU_AUTO_FADE,
+                st.tray_auto_fade,
+                MF_STRING | if auto_fade_mode { MF_CHECKED } else { 0 },
+            );
             add(MENU_TIMER_TOGGLE, st.tray_timer_toggle, MF_STRING);
             add(MENU_TIMER_RESET, st.tray_timer_reset, MF_STRING);
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());

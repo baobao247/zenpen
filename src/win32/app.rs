@@ -2,15 +2,15 @@ use crate::config::{
     AppConfig, HotkeyAction, Language, SpotlightStyle, Strings, ToolbarOrientation,
 };
 use crate::geometry::{constrain_freehand_line, constrain_shape_end, shape_exact_bounds};
-use crate::renderer::canvas::{BrushRing, CanvasToast, LivePreview};
+use crate::renderer::canvas::{BrushRing, CanvasToast, CursorPreview, LivePreview};
 use crate::renderer::{copy_rgba_to_bgra_rect, CanvasRenderer, GdiPlusGuard};
 use crate::state::{
     AppState, BoardMode, BoundingBox, DrawableItem, FadingStroke, StrokePoint, Tool, PRESET_WIDTHS,
 };
 use crate::win32::canvas_wnd::CanvasWindow;
 use crate::win32::hotkeys::{
-    HotkeyManager, PAGE_NEXT_ID, PAGE_PREV_ID, QUICK_COLOR_BASE_ID, QUICK_COLOR_COUNT,
-    TIMER_RESET_ID, TIMER_TOGGLE_ID,
+    HotkeyManager, AUTO_FADE_TOGGLE_ID, PAGE_NEXT_ID, PAGE_PREV_ID, QUICK_COLOR_BASE_ID,
+    QUICK_COLOR_COUNT, TIMER_RESET_ID, TIMER_TOGGLE_ID,
 };
 use crate::win32::screenshot::{
     copy_rgba_to_clipboard, render_snip_overlay, save_rgba_png, ScreenSnapshot,
@@ -18,9 +18,10 @@ use crate::win32::screenshot::{
 use crate::win32::settings_wnd::{SettingsAction, SettingsWindow};
 use crate::win32::shortcuts;
 use crate::win32::spotlight_wnd::SpotlightWindow;
+use crate::win32::text_editor_wnd::TextEditorWindow;
 use crate::win32::toolbar_wnd::{PopoutItem, ToolbarSlot, ToolbarWindow};
 use crate::win32::tray::{
-    TrayIcon, MENU_CLEAR, MENU_CURSOR_MODE, MENU_EXIT, MENU_LANG_EN, MENU_LANG_VI,
+    TrayIcon, MENU_AUTO_FADE, MENU_CLEAR, MENU_CURSOR_MODE, MENU_EXIT, MENU_LANG_EN, MENU_LANG_VI,
     MENU_OPEN_SHOTS, MENU_PAGE_NEXT, MENU_SETTINGS, MENU_TIMER_RESET, MENU_TIMER_TOGGLE,
     MENU_TOGGLE_INK, MENU_TOGGLE_TOOLBAR, WM_TRAY_CALLBACK,
 };
@@ -29,6 +30,7 @@ use std::cell::RefCell;
 use std::ptr;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -37,6 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const MSG_CLASS: &str = "ZenPen_MessageHost";
+const UNIVERSAL_FADE_OUT_SECS: f32 = 1.25;
 
 thread_local! {
     static APP_INSTANCE: RefCell<Option<AppController>> = const { RefCell::new(None) };
@@ -57,7 +60,9 @@ enum DragState {
     Freehand {
         points: Vec<StrokePoint>,
         is_highlighter: bool,
-        is_fading: bool,
+    },
+    Laser {
+        stroke_idx: usize,
     },
     Shape {
         start: (f32, f32),
@@ -68,6 +73,13 @@ enum DragState {
         start: Option<(f32, f32)>,
         cur: (f32, f32),
     },
+}
+
+struct CountdownTimer {
+    remaining_secs: u32,
+    running: bool,
+    visible: bool,
+    last_tick: Instant,
 }
 
 unsafe extern "system" fn msg_host_proc(
@@ -101,6 +113,10 @@ unsafe extern "system" fn msg_host_proc(
                     with_app(|a| a.action_reset_timer());
                     return 0;
                 }
+                AUTO_FADE_TOGGLE_ID => {
+                    with_app(|a| a.action_toggle_auto_fade());
+                    return 0;
+                }
                 _ => {}
             }
             if let Some(action) = HotkeyAction::from_id(id) {
@@ -124,13 +140,6 @@ unsafe extern "system" fn msg_host_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-struct CountdownTimer {
-    remaining_secs: u32,
-    running: bool,
-    visible: bool,
-    last_tick: Instant,
-}
-
 pub struct AppController {
     pub config: AppConfig,
     pub state: AppState,
@@ -145,9 +154,14 @@ pub struct AppController {
     hotkeys: HotkeyManager,
     tray: TrayIcon,
     settings: Option<SettingsWindow>,
+    text_editor: Option<TextEditorWindow>,
     drag: DragState,
     last_live_bounds: Option<BoundingBox>,
-    last_pen_pressure: f32,
+    last_hover_bounds: Option<BoundingBox>,
+    hover_cursor: Option<(f32, f32)>,
+    hw_pen_pressure: Option<f32>,
+    last_move_time: Instant,
+    smoothed_pressure: f32,
     brush_ring: Option<BrushRing>,
     toast: Option<CanvasToast>,
     timer: CountdownTimer,
@@ -209,9 +223,12 @@ impl AppController {
         let tray = TrayIcon::new(msg_hwnd, config.language);
         let initial_secs = config.countdown_minutes.saturating_mul(60);
 
+        let mut state = AppState::new();
+        state.auto_fade_mode = config.auto_fade_mode;
+
         let mut controller = Self {
             config,
-            state: AppState::new(),
+            state,
             dpi_scale,
             vscreen,
             _gdiplus: gdiplus,
@@ -223,9 +240,14 @@ impl AppController {
             hotkeys,
             tray,
             settings: None,
+            text_editor: None,
             drag: DragState::None,
             last_live_bounds: None,
-            last_pen_pressure: 1.0,
+            last_hover_bounds: None,
+            hover_cursor: None,
+            hw_pen_pressure: None,
+            last_move_time: Instant::now(),
+            smoothed_pressure: 1.0,
             brush_ring: None,
             toast: None,
             timer: CountdownTimer {
@@ -243,7 +265,7 @@ impl AppController {
             let msg = controller.strings().toast_welcome;
             controller.toast = Some(CanvasToast {
                 text: msg.to_string(),
-                expires_at: Instant::now() + Duration::from_millis(4200),
+                expires_at: Instant::now() + Duration::from_millis(4500),
             });
             controller.ensure_anim_timer();
             controller.render_canvas(None);
@@ -270,9 +292,11 @@ impl AppController {
     }
 
     fn shutdown(&mut self) {
+        self.text_editor = None;
         self.hotkeys.unregister_all(self.msg_hwnd);
         self.config.toolbar_x = self.toolbar.pos_x;
         self.config.toolbar_y = self.toolbar.pos_y;
+        self.config.auto_fade_mode = self.state.auto_fade_mode;
         let _ = self.config.save();
         if !self.msg_hwnd.is_null() {
             unsafe { DestroyWindow(self.msg_hwnd) };
@@ -288,14 +312,45 @@ impl AppController {
         self.snip_snapshot.is_some()
     }
 
-    pub fn set_last_pen_pressure(&mut self, pressure: f32) {
-        self.last_pen_pressure = pressure.clamp(0.3, 1.75);
+    pub fn set_hardware_pen_pressure(&mut self, pressure: f32) {
+        self.hw_pen_pressure = Some(pressure.clamp(0.3, 1.75));
+    }
+
+    fn next_stroke_pressure(&mut self, dx: f32, dy: f32, now: Instant) -> f32 {
+        if let Some(hw) = self.hw_pen_pressure {
+            return hw;
+        }
+        if !self.config.natural_pen_physics {
+            return 1.0;
+        }
+        let dt = now.duration_since(self.last_move_time).as_secs_f32().max(0.004);
+        self.last_move_time = now;
+        let speed = (dx * dx + dy * dy).sqrt() / dt; // px/sec
+        // ScreenBrush-style organic taper: slower = fuller (1.16), fast flick = crisp thin (0.76).
+        let target = (1.16 - (speed / 2600.0) * 0.40).clamp(0.76, 1.16);
+        self.smoothed_pressure = self.smoothed_pressure * 0.72 + target * 0.28;
+        self.smoothed_pressure
+    }
+
+    fn commit_item(&mut self, item: DrawableItem) -> BoundingBox {
+        let bb = item.bounds();
+        let faded = self.state.push_or_fade_item(
+            item,
+            self.config.auto_fade_hold_secs,
+            UNIVERSAL_FADE_OUT_SECS,
+        );
+        if faded {
+            self.ensure_anim_timer();
+        } else {
+            self.renderer.invalidate_static();
+        }
+        bb
     }
 
     fn show_toast(&mut self, text: impl Into<String>) {
         self.toast = Some(CanvasToast {
             text: text.into(),
-            expires_at: Instant::now() + Duration::from_millis(2000),
+            expires_at: Instant::now() + Duration::from_millis(2100),
         });
         self.ensure_anim_timer();
         self.render_canvas(None);
@@ -304,6 +359,7 @@ impl AppController {
     fn ensure_anim_timer(&self) {
         let now = Instant::now();
         let active = !self.state.fading_strokes.is_empty()
+            || !self.state.fading_items.is_empty()
             || self.brush_ring.as_ref().is_some_and(|r| now < r.expires_at)
             || self.toast.as_ref().is_some_and(|t| now < t.expires_at)
             || self.timer.running;
@@ -324,6 +380,42 @@ impl AppController {
         );
     }
 
+    fn mode_badge_text(&self) -> Option<String> {
+        let st = self.strings();
+        let fade_on = self.state.auto_fade_mode;
+        let page = self.state.active_page;
+        match (fade_on, page > 0) {
+            (true, true) => Some(format!("{}  •  {} {} / 3", st.toast_mode_fade, st.toast_page_fmt, page + 1)),
+            (true, false) => Some(st.toast_mode_fade.to_string()),
+            (false, true) => Some(format!("{} {} / 3", st.toast_page_fmt, page + 1)),
+            (false, false) => None,
+        }
+    }
+
+    fn active_cursor_preview(&self) -> Option<CursorPreview> {
+        if self.snip_active() || !matches!(self.drag, DragState::None) {
+            return None;
+        }
+        let (x, y) = self.hover_cursor?;
+        match self.state.tool {
+            Tool::Eraser => Some(CursorPreview {
+                x,
+                y,
+                radius: self.state.effective_width() * 0.5,
+                color: self.state.color,
+                is_eraser: true,
+            }),
+            Tool::Pen | Tool::Highlighter => Some(CursorPreview {
+                x,
+                y,
+                radius: self.state.effective_width() * 0.5,
+                color: self.state.color,
+                is_eraser: false,
+            }),
+            _ => None,
+        }
+    }
+
     fn render_canvas(&mut self, dirty: Option<BoundingBox>) {
         if self.snip_snapshot.is_some() {
             self.render_snip_frame();
@@ -334,13 +426,12 @@ impl AppController {
             DragState::Freehand {
                 points,
                 is_highlighter,
-                is_fading,
             } => Some(LivePreview::Freehand {
                 points: points.clone(),
                 color: self.state.color,
                 width: self.state.effective_width(),
                 is_highlighter: *is_highlighter,
-                is_fading: *is_fading,
+                is_fading: false,
             }),
             DragState::Shape { start, cur } => Some(LivePreview::Shape {
                 kind: self.state.active_shape,
@@ -355,6 +446,8 @@ impl AppController {
             _ => None,
         };
 
+        let mode_badge = self.mode_badge_text();
+        let cursor_preview = self.active_cursor_preview();
         let clip = dirty.and_then(|bb| bb.to_clamped_i32(self.renderer.width, self.renderer.height));
         let timer_buf = if self.timer.visible {
             let mins = self.timer.remaining_secs / 60;
@@ -368,6 +461,14 @@ impl AppController {
         };
         let timer_pill = timer_buf.as_ref().map(|(s, u)| (s.as_str(), *u));
 
+        let use_region = clip.is_some()
+            && self.state.fading_strokes.is_empty()
+            && self.state.fading_items.is_empty()
+            && self.brush_ring.is_none()
+            && self.toast.is_none()
+            && timer_pill.is_none()
+            && mode_badge.is_none();
+
         self.renderer.render_frame_region(
             &self.state,
             preview.as_ref(),
@@ -376,20 +477,25 @@ impl AppController {
             self.config.highlighter_opacity,
             now,
             self.dpi_scale,
-            clip,
+            if use_region { clip } else { None },
             timer_pill,
         );
+
+        if let Some(cp) = &cursor_preview {
+            self.renderer.draw_cursor_preview(cp, self.dpi_scale);
+        }
+        if !use_region {
+            if let Some(badge) = &mode_badge {
+                self.renderer.draw_mode_badge(badge, self.dpi_scale);
+            }
+        }
 
         let src = self.renderer.composite.data();
         let w = self.renderer.width as usize;
         let h = self.renderer.height as usize;
 
-        if let Some((x0, y0, x1, y1)) = clip {
-            if self.state.fading_strokes.is_empty()
-                && self.brush_ring.is_none()
-                && self.toast.is_none()
-                && timer_pill.is_none()
-            {
+        if use_region {
+            if let Some((x0, y0, x1, y1)) = clip {
                 copy_rgba_to_bgra_rect(
                     src,
                     self.canvas.surface.pixels_mut(),
@@ -456,11 +562,13 @@ impl AppController {
         if self.snip_active() {
             self.cancel_snip();
         }
-        if self.canvas.has_active_edit() {
-            self.canvas.destroy_inline_edit();
+        if self.text_editor.is_some() {
+            self.commit_text_editor();
         }
         self.drag = DragState::None;
         self.last_live_bounds = None;
+        self.hover_cursor = None;
+        self.last_hover_bounds = None;
         let prev_ct = self.state.tool.is_click_through();
         self.state.tool = tool;
         let next_ct = tool.is_click_through();
@@ -509,11 +617,22 @@ impl AppController {
             self.cancel_snip();
             return;
         }
-        if self.canvas.has_active_edit() {
-            self.canvas.destroy_inline_edit();
+        if self.text_editor.is_some() {
+            self.cancel_text_editor();
             return;
         }
         self.select_tool(Tool::Cursor);
+    }
+
+    pub fn on_display_change(&mut self) {
+        let vs = VirtualScreen::query();
+        self.vscreen = vs;
+        self.dpi_scale = system_dpi_scale();
+        self.renderer.resize(vs.width as u32, vs.height as u32);
+        self.canvas.resize_to_virtual_screen(vs);
+        self.spotlight.set_virtual_screen(vs);
+        self.render_canvas(None);
+        self.render_toolbar();
     }
 
     pub fn action_undo(&mut self) {
@@ -533,7 +652,11 @@ impl AppController {
     }
 
     pub fn action_clear(&mut self) {
-        if self.state.clear_all() {
+        let had_fading = !self.state.fading_items.is_empty() || !self.state.fading_strokes.is_empty();
+        self.state.fading_items.clear();
+        self.state.fading_strokes.clear();
+        let cleared = self.state.clear_all();
+        if cleared || had_fading {
             self.renderer.invalidate_static();
             let msg = self.strings().toast_cleared;
             self.show_toast(msg);
@@ -550,6 +673,25 @@ impl AppController {
             self.strings().toast_ink_shown
         };
         self.show_toast(msg);
+        self.render_toolbar();
+    }
+
+    pub fn action_toggle_auto_fade(&mut self) {
+        self.state.auto_fade_mode = !self.state.auto_fade_mode;
+        self.config.auto_fade_mode = self.state.auto_fade_mode;
+        let _ = self.config.save();
+        let msg = if self.state.auto_fade_mode {
+            self.strings().toast_fade_on
+        } else {
+            self.strings().toast_fade_off
+        };
+        self.show_toast(msg);
+        if self.toolbar.popout_open {
+            let strings = self.strings();
+            let theme = self.config.resolved_theme();
+            self.toolbar
+                .render_popout(&self.state, strings, &theme, self.vscreen);
+        }
         self.render_toolbar();
     }
 
@@ -599,6 +741,7 @@ impl AppController {
     }
 
     pub fn action_switch_page_delta(&mut self, delta: i32) {
+        self.text_editor = None;
         let idx = if delta < 0 {
             self.state.prev_page()
         } else {
@@ -647,6 +790,7 @@ impl AppController {
         if self.snip_active() {
             return;
         }
+        self.text_editor = None;
         self.toolbar.close_popout();
         self.toolbar.hide_tooltip();
         let was_toolbar_vis = self.toolbar.is_visible();
@@ -741,22 +885,44 @@ impl AppController {
             self.render_snip_frame();
             return;
         }
-        if self.canvas.has_active_edit() {
+        if self.text_editor.is_some() {
+            self.commit_text_editor();
             return;
         }
+        self.hover_cursor = None;
+        self.last_hover_bounds = None;
+        let now = Instant::now();
+        self.last_move_time = now;
+        self.smoothed_pressure = 1.0;
+
         match self.state.tool {
             Tool::Cursor => {}
-            Tool::Pen | Tool::Highlighter | Tool::FadingInk => {
-                let p = StrokePoint::new(x, y, self.last_pen_pressure);
+            Tool::Pen | Tool::Highlighter => {
+                let p = StrokePoint::new(x, y, self.hw_pen_pressure.unwrap_or(1.0));
                 let pad = self.state.effective_width() * 2.2 + 16.0;
                 self.last_live_bounds = Some(BoundingBox::from_rect(x, y, x, y, pad));
                 self.drag = DragState::Freehand {
                     points: vec![p],
                     is_highlighter: self.state.tool == Tool::Highlighter,
-                    is_fading: self.state.tool == Tool::FadingInk,
                 };
                 self.canvas.capture_mouse();
                 self.render_canvas(self.last_live_bounds);
+            }
+            Tool::FadingInk => {
+                let p = StrokePoint::new(x, y, self.hw_pen_pressure.unwrap_or(1.0));
+                let fs = FadingStroke::from_timed_points(
+                    vec![p],
+                    vec![now],
+                    self.state.color,
+                    self.state.effective_width(),
+                    self.config.fading_duration_secs,
+                );
+                let idx = self.state.fading_strokes.len();
+                self.state.fading_strokes.push(fs);
+                self.drag = DragState::Laser { stroke_idx: idx };
+                self.canvas.capture_mouse();
+                self.ensure_anim_timer();
+                self.render_canvas(None);
             }
             Tool::Shape(_) => {
                 let bb = shape_exact_bounds(
@@ -773,8 +939,11 @@ impl AppController {
                 self.canvas.capture_mouse();
             }
             Tool::StepStamp => {
-                let bb = self.state.place_step_badge(x, y, self.dpi_scale);
-                self.renderer.invalidate_static();
+                let num = self.state.step_counter;
+                let rad = self.state.step_badge_radius(self.dpi_scale);
+                let item = DrawableItem::new_step_badge(x, y, num, self.state.color, rad);
+                self.state.step_counter = self.state.step_counter.saturating_add(1);
+                let bb = self.commit_item(item);
                 self.render_canvas(Some(bb));
                 self.render_toolbar();
             }
@@ -790,27 +959,57 @@ impl AppController {
             Tool::Text => {
                 let fs = self.state.text_font_size(self.dpi_scale);
                 let bg_light = self.state.board_mode == BoardMode::Whiteboard;
-                self.canvas.spawn_inline_edit(x, y, fs, self.state.color, bg_light);
+                let screen_x = x.round() as i32 + self.vscreen.x;
+                let screen_y = y.round() as i32 + self.vscreen.y;
+                if let Ok(ed) = TextEditorWindow::open(
+                    screen_x,
+                    screen_y,
+                    fs,
+                    self.state.color,
+                    self.config.text_bold_default,
+                    self.config.text_pill_default,
+                    bg_light,
+                    self.config.resolved_theme(),
+                    self.dpi_scale,
+                    self.vscreen,
+                ) {
+                    self.text_editor = Some(ed);
+                }
             }
         }
     }
 
     pub fn on_canvas_mouse_move(&mut self, x: f32, y: f32, shift: bool) {
+        let now = Instant::now();
         match &mut self.drag {
-            DragState::None => {}
+            DragState::None => {
+                // Lightweight hover cursor ring for Eraser / Pen / Highlighter.
+                if matches!(
+                    self.state.tool,
+                    Tool::Eraser | Tool::Pen | Tool::Highlighter
+                ) && !self.snip_active()
+                {
+                    let r = self.state.effective_width() * 0.5 + 8.0 * self.dpi_scale;
+                    let cur_bb = BoundingBox::from_rect(x, y, x, y, r);
+                    let dirty = match self.last_hover_bounds {
+                        Some(prev) => prev.union(&cur_bb),
+                        None => cur_bb,
+                    };
+                    self.hover_cursor = Some((x, y));
+                    self.last_hover_bounds = Some(cur_bb);
+                    self.render_canvas(Some(dirty));
+                }
+            }
             DragState::Freehand {
                 points,
                 is_highlighter,
-                is_fading,
             } => {
                 let width = self.state.effective_width();
-                // Hold Shift in Pen / Highlighter mode to draw a clean straight snapped line!
-                if shift && !*is_fading {
+                if shift {
                     let start = points[0];
                     let snapped = constrain_freehand_line((start.x, start.y), (x, y));
-                    let p_end = StrokePoint::new(snapped.0, snapped.1, 1.0);
                     points.truncate(1);
-                    points.push(p_end);
+                    points.push(StrokePoint::new(snapped.0, snapped.1, 1.0));
                     let cur_bb = BoundingBox::from_points(points, width * 2.0 + 16.0);
                     let dirty = match self.last_live_bounds {
                         Some(prev) => prev.union(&cur_bb),
@@ -821,32 +1020,53 @@ impl AppController {
                     return;
                 }
 
-                // Coalesce sub-pixel mouse jitter (great for 1000Hz gaming mice).
-                if let Some(last) = points.last() {
-                    let dx = x - last.x;
-                    let dy = y - last.y;
-                    if dx * dx + dy * dy < 2.25 {
-                        return;
-                    }
+                let last = points.last().copied().unwrap_or(StrokePoint::new(x, y, 1.0));
+                let dx = x - last.x;
+                let dy = y - last.y;
+                if dx * dx + dy * dy < 2.25 {
+                    return;
                 }
-                let p = StrokePoint::new(x, y, self.last_pen_pressure);
-                let prev = points.last().copied().unwrap_or(p);
-                points.push(p);
-                let cur_bb = if *is_highlighter {
-                    BoundingBox::from_points(points, width * 1.9 + 14.0)
+                let is_hl = *is_highlighter;
+                let pressure = if is_hl {
+                    1.0
                 } else {
-                    BoundingBox::from_rect(prev.x, prev.y, p.x, p.y, width * 2.2 + 16.0)
+                    self.next_stroke_pressure(dx, dy, now)
                 };
-                let dirty = if *is_highlighter {
-                    match self.last_live_bounds {
-                        Some(prev_b) => prev_b.union(&cur_bb),
-                        None => cur_bb,
+                let p = StrokePoint::new(x, y, pressure);
+                if let DragState::Freehand { points, .. } = &mut self.drag {
+                    points.push(p);
+                    let cur_bb = if is_hl {
+                        BoundingBox::from_points(points, width * 1.9 + 14.0)
+                    } else {
+                        BoundingBox::from_rect(last.x, last.y, p.x, p.y, width * 2.3 + 16.0)
+                    };
+                    let dirty = if is_hl {
+                        match self.last_live_bounds {
+                            Some(prev_b) => prev_b.union(&cur_bb),
+                            None => cur_bb,
+                        }
+                    } else {
+                        cur_bb
+                    };
+                    self.last_live_bounds = Some(BoundingBox::from_points(points, width * 2.3 + 16.0));
+                    self.render_canvas(Some(dirty));
+                }
+            }
+            DragState::Laser { stroke_idx } => {
+                let idx = *stroke_idx;
+                if let Some(stroke) = self.state.fading_strokes.get_mut(idx) {
+                    if let Some(last) = stroke.points.last() {
+                        let dx = x - last.x;
+                        let dy = y - last.y;
+                        if dx * dx + dy * dy < 2.25 {
+                            return;
+                        }
                     }
-                } else {
-                    cur_bb
-                };
-                self.last_live_bounds = Some(BoundingBox::from_points(points, width * 2.2 + 16.0));
-                self.render_canvas(Some(dirty));
+                    stroke.points.push(StrokePoint::new(x, y, 1.0));
+                    stroke.point_times.push(now);
+                    stroke.created_at = now;
+                }
+                self.render_canvas(None);
             }
             DragState::Shape { start, cur } => {
                 let next = constrain_shape_end(self.state.active_shape, *start, (x, y), shift);
@@ -891,40 +1111,33 @@ impl AppController {
             DragState::Freehand {
                 mut points,
                 is_highlighter,
-                is_fading,
             } => {
-                if shift && !is_fading && !points.is_empty() {
+                if shift && !points.is_empty() {
                     let s = points[0];
                     let snapped = constrain_freehand_line((s.x, s.y), (x, y));
                     points.truncate(1);
                     points.push(StrokePoint::new(snapped.0, snapped.1, 1.0));
                 } else {
-                    points.push(StrokePoint::new(x, y, self.last_pen_pressure));
+                    points.push(StrokePoint::new(x, y, self.smoothed_pressure));
                 }
                 let width = self.state.effective_width();
-                if is_fading {
-                    let fs = FadingStroke::new(
-                        points,
-                        self.state.color,
-                        width,
-                        Instant::now(),
-                        self.config.fading_duration_secs,
-                    );
-                    self.state.fading_strokes.push(fs);
-                    self.ensure_anim_timer();
-                    self.render_canvas(None);
-                } else {
-                    let item =
-                        DrawableItem::new_freehand(points, self.state.color, width, is_highlighter);
-                    let dirty = match prev_live_bb {
-                        Some(p) => p.union(&item.bounds()),
-                        None => item.bounds(),
-                    };
-                    self.state.push_item(item);
-                    self.renderer.invalidate_static();
-                    self.render_canvas(Some(dirty));
-                    self.render_toolbar();
+                let item =
+                    DrawableItem::new_freehand(points, self.state.color, width, is_highlighter);
+                let bb = self.commit_item(item);
+                let dirty = match prev_live_bb {
+                    Some(p) => p.union(&bb),
+                    None => bb,
+                };
+                self.render_canvas(Some(dirty));
+                self.render_toolbar();
+            }
+            DragState::Laser { stroke_idx } => {
+                if let Some(stroke) = self.state.fading_strokes.get_mut(stroke_idx) {
+                    stroke.points.push(StrokePoint::new(x, y, 1.0));
+                    stroke.point_times.push(Instant::now());
                 }
+                self.ensure_anim_timer();
+                self.render_canvas(None);
             }
             DragState::Shape { start, .. } => {
                 let end = constrain_shape_end(self.state.active_shape, start, (x, y), shift);
@@ -941,12 +1154,11 @@ impl AppController {
                         self.state.shape_style.dashed,
                         self.config.shape_rounded_rect,
                     );
+                    let bb = self.commit_item(item);
                     let dirty = match prev_live_bb {
-                        Some(p) => p.union(&item.bounds()),
-                        None => item.bounds(),
+                        Some(p) => p.union(&bb),
+                        None => bb,
                     };
-                    self.state.push_item(item);
-                    self.renderer.invalidate_static();
                     self.render_canvas(Some(dirty));
                     self.render_toolbar();
                 } else {
@@ -974,7 +1186,8 @@ impl AppController {
                 }
             }
         }
-        self.last_pen_pressure = 1.0;
+        self.hw_pen_pressure = None;
+        self.smoothed_pressure = 1.0;
     }
 
     pub fn on_canvas_right_click(&mut self) {
@@ -1010,25 +1223,89 @@ impl AppController {
         self.render_canvas(None);
     }
 
-    pub fn commit_inline_text(&mut self, edit_hwnd: HWND) {
-        if let Some((x, y, text, font_size, mw, mh)) = self.canvas.take_inline_edit_result(edit_hwnd)
-        {
-            let item = DrawableItem::new_text(x, y, text, self.state.color, font_size, mw, mh);
-            let bb = item.bounds();
-            self.state.push_item(item);
-            self.renderer.invalidate_static();
+    // Floating Text Editor callbacks
+    pub fn commit_text_editor(&mut self) {
+        let Some(ed) = self.text_editor.take() else {
+            return;
+        };
+        if let Some(res) = ed.take_result() {
+            self.config.text_bold_default = res.bold;
+            self.config.text_pill_default = res.has_pill;
+            let item = DrawableItem::new_text_styled(
+                res.canvas_x,
+                res.canvas_y,
+                res.text,
+                self.state.color,
+                res.font_size,
+                res.bold,
+                res.has_pill,
+                res.measured_w,
+                res.measured_h,
+            );
+            let bb = self.commit_item(item);
+            let _ = self.config.save();
             self.render_canvas(Some(bb));
             self.render_toolbar();
         }
     }
 
-    pub fn cancel_inline_text(&mut self) {
-        self.canvas.destroy_inline_edit();
+    pub fn cancel_text_editor(&mut self) {
+        self.text_editor = None;
+    }
+
+    pub fn text_editor_toggle_bold(&mut self) {
+        if let Some(ed) = &mut self.text_editor {
+            self.config.text_bold_default = ed.toggle_bold();
+        }
+    }
+
+    pub fn text_editor_toggle_pill(&mut self) {
+        if let Some(ed) = &mut self.text_editor {
+            self.config.text_pill_default = ed.toggle_pill();
+        }
+    }
+
+    pub fn text_editor_wheel(&mut self, steps: f32) {
+        if let Some(ed) = &mut self.text_editor {
+            ed.adjust_font_size(steps);
+        }
+    }
+
+    pub fn text_editor_auto_resize(&mut self) {
+        if let Some(ed) = &mut self.text_editor {
+            ed.auto_resize();
+        }
+    }
+
+    pub fn text_editor_begin_drag(&mut self) {
+        if let Some(ed) = &mut self.text_editor {
+            ed.begin_drag();
+        }
+    }
+
+    pub fn text_editor_update_drag(&mut self) {
+        if let Some(ed) = &mut self.text_editor {
+            ed.update_drag();
+        }
+    }
+
+    pub fn text_editor_end_drag(&mut self) {
+        if let Some(ed) = &mut self.text_editor {
+            ed.end_drag();
+        }
+    }
+
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn paint_text_editor_header(&self, hdc: HDC) {
+        if let Some(ed) = &self.text_editor {
+            ed.paint_header(hdc);
+        }
     }
 
     pub fn on_animation_tick(&mut self) {
         let now = Instant::now();
-        let mut changed = !self.state.fading_strokes.is_empty();
+        let mut changed =
+            !self.state.fading_strokes.is_empty() || !self.state.fading_items.is_empty();
         let still_fading = self.state.prune_fading_strokes(now);
 
         if let Some(r) = &self.brush_ring {
@@ -1196,6 +1473,9 @@ impl AppController {
             Some(ToolbarSlot::Spotlight) => {
                 self.toggle_spotlight_style();
             }
+            Some(ToolbarSlot::Laser) => {
+                self.action_toggle_auto_fade();
+            }
             _ => self.on_tray_right_click(),
         }
     }
@@ -1258,6 +1538,10 @@ impl AppController {
             PopoutItem::ToggleDash => {
                 self.state.shape_style.dashed = !self.state.shape_style.dashed;
             }
+            PopoutItem::ToggleAutoFade => {
+                self.action_toggle_auto_fade();
+                return;
+            }
             PopoutItem::ResetStep => {
                 self.state.reset_step_counter();
                 let msg = self.strings().toast_step_reset;
@@ -1284,6 +1568,7 @@ impl AppController {
             self.config.language,
             self.state.ghost_mode,
             self.state.ink_hidden,
+            self.state.auto_fade_mode,
         );
         match cmd {
             MENU_TOGGLE_TOOLBAR => self.action_toggle_ghost_mode(),
@@ -1291,6 +1576,7 @@ impl AppController {
             MENU_TOGGLE_INK => self.action_toggle_hide_ink(),
             MENU_CLEAR => self.action_clear(),
             MENU_PAGE_NEXT => self.action_switch_page_delta(1),
+            MENU_AUTO_FADE => self.action_toggle_auto_fade(),
             MENU_TIMER_TOGGLE => self.action_toggle_timer(),
             MENU_TIMER_RESET => self.action_reset_timer(),
             MENU_SETTINGS => self.open_settings(),
@@ -1346,6 +1632,7 @@ impl AppController {
             SettingsAction::None => {}
             SettingsAction::Close => self.settings = None,
             SettingsAction::ConfigChanged => {
+                self.state.auto_fade_mode = self.config.auto_fade_mode;
                 self.tray.update_language(self.config.language);
                 self.spotlight.update_style(
                     self.config.spotlight_radius,

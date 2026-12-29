@@ -1,7 +1,11 @@
 use crate::geometry::{arrow_geometry, filter_points};
-use crate::renderer::text::{draw_text_onto_pixmap, draw_text_onto_pixmap_styled, measure_text_styled};
+use crate::renderer::text::{
+    draw_multiline_text_styled, draw_text_onto_pixmap, draw_text_onto_pixmap_styled,
+    measure_text_styled,
+};
 use crate::state::{
-    AppState, BoardMode, BoundingBox, DrawableItem, FadingStroke, ShapeKind, StrokePoint,
+    AppState, BoardMode, BoundingBox, DrawableItem, FadingItem, FadingStroke, ShapeKind,
+    StrokePoint,
 };
 use std::time::Instant;
 use tiny_skia::{
@@ -43,6 +47,15 @@ pub struct BrushRing {
 pub struct CanvasToast {
     pub text: String,
     pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CursorPreview {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub color: [u8; 3],
+    pub is_eraser: bool,
 }
 
 /// High-efficiency two-layer CPU SIMD canvas renderer.
@@ -128,6 +141,7 @@ impl CanvasRenderer {
         let backdrop = Self::backdrop_rgba(state);
         let can_use_region = dirty_clip.is_some()
             && state.fading_strokes.is_empty()
+            && state.fading_items.is_empty()
             && brush_ring.is_none()
             && toast.is_none()
             && timer_pill.is_none();
@@ -213,9 +227,15 @@ impl CanvasRenderer {
         );
 
         for stroke in &state.fading_strokes {
-            let alpha = stroke.alpha_at(now);
+            if stroke.alpha_at(now) > 0.005 {
+                render_timed_laser(&mut self.composite, stroke, now);
+            }
+        }
+
+        for fi in &state.fading_items {
+            let alpha = fi.alpha_at(now);
             if alpha > 0.005 {
-                render_fading_stroke(&mut self.composite, stroke, alpha);
+                render_fading_item(&mut self.composite, fi, alpha, highlighter_opacity);
             }
         }
 
@@ -238,6 +258,14 @@ impl CanvasRenderer {
         if let Some((txt, urgent)) = timer_pill {
             render_timer_pill(&mut self.composite, txt, urgent, dpi_scale);
         }
+    }
+
+    pub fn draw_cursor_preview(&mut self, preview: &CursorPreview, dpi_scale: f32) {
+        render_cursor_preview(&mut self.composite, preview, dpi_scale);
+    }
+
+    pub fn draw_mode_badge(&mut self, text: &str, dpi_scale: f32) {
+        render_mode_badge(&mut self.composite, text, dpi_scale);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -360,9 +388,11 @@ fn render_item(dst: &mut Pixmap, item: &DrawableItem, highlighter_opacity: f32) 
             text,
             color,
             font_size,
+            bold,
+            has_pill,
             ..
         } => {
-            draw_text_onto_pixmap(
+            draw_multiline_text_styled(
                 dst,
                 text,
                 *x,
@@ -370,6 +400,8 @@ fn render_item(dst: &mut Pixmap, item: &DrawableItem, highlighter_opacity: f32) 
                 *font_size,
                 [color[0], color[1], color[2], 255],
                 "Segoe UI",
+                *bold,
+                *has_pill,
             );
         }
     }
@@ -529,6 +561,194 @@ pub fn render_non_stacking_highlighter(
     opacity: f32,
 ) {
     render_non_stacking_highlighter_tight(dst, points, color, width, opacity);
+}
+
+fn render_item_tf(
+    dst: &mut Pixmap,
+    item: &DrawableItem,
+    highlighter_opacity: f32,
+    ox: f32,
+    oy: f32,
+) {
+    match item {
+        DrawableItem::Freehand {
+            points,
+            color,
+            width,
+            is_highlighter,
+            ..
+        } => {
+            let shifted: Vec<StrokePoint> = points
+                .iter()
+                .map(|p| StrokePoint::new(p.x - ox, p.y - oy, p.pressure))
+                .collect();
+            if *is_highlighter {
+                render_non_stacking_highlighter_tight(
+                    dst,
+                    &shifted,
+                    *color,
+                    *width,
+                    highlighter_opacity,
+                );
+            } else {
+                render_pen_stroke(dst, &shifted, *color, *width, 255);
+            }
+        }
+        DrawableItem::Shape {
+            kind,
+            start,
+            end,
+            color,
+            width,
+            filled,
+            dashed,
+            rounded,
+            ..
+        } => render_shape_styled(
+            dst,
+            *kind,
+            (start.0 - ox, start.1 - oy),
+            (end.0 - ox, end.1 - oy),
+            *color,
+            *width,
+            *filled,
+            *dashed,
+            *rounded,
+        ),
+        DrawableItem::StepBadge {
+            x,
+            y,
+            number,
+            color,
+            radius,
+            ..
+        } => render_step_badge(dst, x - ox, y - oy, *number, *color, *radius),
+        DrawableItem::Text {
+            x,
+            y,
+            text,
+            color,
+            font_size,
+            bold,
+            has_pill,
+            ..
+        } => {
+            draw_multiline_text_styled(
+                dst,
+                text,
+                x - ox,
+                y - oy,
+                *font_size,
+                [color[0], color[1], color[2], 255],
+                "Segoe UI",
+                *bold,
+                *has_pill,
+            );
+        }
+    }
+}
+
+/// Renders ANY `DrawableItem` (Pen, Highlighter, Shapes, Arrows, Step Badges, Text) with smooth
+/// fade alpha using a tight bounding-box scratch buffer during decay (zero permanent RAM cost).
+pub fn render_fading_item(
+    dst: &mut Pixmap,
+    fi: &FadingItem,
+    alpha: f32,
+    highlighter_opacity: f32,
+) {
+    if alpha >= 0.995 {
+        render_item(dst, &fi.item, highlighter_opacity);
+        return;
+    }
+    if alpha <= 0.005 {
+        return;
+    }
+    let bb = fi.item.bounds().inflated(16.0);
+    let Some((x0, y0, x1, y1)) = bb.to_clamped_i32(dst.width(), dst.height()) else {
+        return;
+    };
+    let bw = (x1 - x0) as u32;
+    let bh = (y1 - y0) as u32;
+    let Some(mut local) = Pixmap::new(bw, bh) else {
+        return;
+    };
+    render_item_tf(
+        &mut local,
+        &fi.item,
+        highlighter_opacity,
+        x0 as f32,
+        y0 as f32,
+    );
+
+    let paint = PixmapPaint {
+        opacity: alpha.clamp(0.0, 1.0),
+        blend_mode: BlendMode::SourceOver,
+        quality: tiny_skia::FilterQuality::Nearest,
+    };
+    dst.draw_pixmap(x0, y0, local.as_ref(), &paint, Transform::identity(), None);
+}
+
+/// Real-time comet-tail laser renderer: each segment uses its own point age so the tail fades
+/// smoothly while drawing, tapering both opacity AND width.
+pub fn render_timed_laser(dst: &mut Pixmap, stroke: &FadingStroke, now: Instant) {
+    if stroke.points.is_empty() {
+        return;
+    }
+    if stroke.points.len() == 1 {
+        let a = stroke.point_alpha_at(0, now);
+        if a > 0.01 {
+            render_fading_stroke(dst, stroke, a);
+        }
+        return;
+    }
+    let core_rgb = [
+        stroke.color[0].saturating_add(75),
+        stroke.color[1].saturating_add(75),
+        stroke.color[2].saturating_add(75),
+    ];
+    let mut glow_paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    let mut core_paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    for i in 0..stroke.points.len() - 1 {
+        let a = stroke.point_alpha_at(i + 1, now);
+        if a <= 0.01 {
+            continue;
+        }
+        let p0 = stroke.points[i];
+        let p1 = stroke.points[i + 1];
+        let mut pb = PathBuilder::new();
+        pb.move_to(p0.x, p0.y);
+        pb.line_to(p1.x, p1.y);
+        let Some(seg) = pb.finish() else {
+            continue;
+        };
+        let w_scale = 0.45 + 0.55 * a;
+        let outer_a = ((a * 0.34) * 255.0).round().clamp(0.0, 255.0) as u8;
+        let core_a = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+
+        glow_paint.set_color_rgba8(stroke.color[0], stroke.color[1], stroke.color[2], outer_a);
+        let glow_st = Stroke {
+            width: (stroke.width * 2.4 * w_scale).max(2.0),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        dst.stroke_path(&seg, &glow_paint, &glow_st, Transform::identity(), None);
+
+        core_paint.set_color_rgba8(core_rgb[0], core_rgb[1], core_rgb[2], core_a);
+        let core_st = Stroke {
+            width: (stroke.width * 0.72 * w_scale).max(1.2),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        dst.stroke_path(&seg, &core_paint, &core_st, Transform::identity(), None);
+    }
 }
 
 pub fn render_fading_stroke(dst: &mut Pixmap, stroke: &FadingStroke, alpha: f32) {
@@ -887,6 +1107,95 @@ fn render_timer_pill(dst: &mut Pixmap, text: &str, urgent: bool, dpi_scale: f32)
         py + pad_y,
         font_size,
         [248, 250, 252, 255],
+        "Segoe UI",
+        true,
+    );
+}
+
+fn render_cursor_preview(dst: &mut Pixmap, preview: &CursorPreview, dpi_scale: f32) {
+    let r = preview.radius.max(3.0);
+    let mut pb = PathBuilder::new();
+    pb.push_circle(preview.x, preview.y, r);
+    if let Some(p) = pb.finish() {
+        let s = dpi_scale.max(1.0);
+        if preview.is_eraser {
+            let mut dark = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            dark.set_color_rgba8(15, 23, 42, 185);
+            dst.stroke_path(
+                &p,
+                &dark,
+                &Stroke {
+                    width: 2.8 * s,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+            let mut light = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            light.set_color_rgba8(248, 250, 252, 235);
+            dst.stroke_path(
+                &p,
+                &light,
+                &Stroke {
+                    width: 1.3 * s,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        } else {
+            let mut ring = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            ring.set_color_rgba8(preview.color[0], preview.color[1], preview.color[2], 200);
+            dst.stroke_path(
+                &p,
+                &ring,
+                &Stroke {
+                    width: 1.3 * s,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+}
+
+fn render_mode_badge(dst: &mut Pixmap, text: &str, dpi_scale: f32) {
+    let s = dpi_scale.max(1.0);
+    let fs = 11.5 * s;
+    let (tw, th) = measure_text_styled(text, fs, "Segoe UI", true);
+    let pad_x = 11.0 * s;
+    let pad_y = 5.0 * s;
+    let pw = tw + pad_x * 2.0;
+    let ph = th + pad_y * 2.0;
+    let px = 18.0 * s;
+    let py = dst.height() as f32 - ph - 18.0 * s;
+    render_rounded_rect(
+        dst,
+        px,
+        py,
+        pw,
+        ph,
+        ph * 0.5,
+        Color::from_rgba8(18, 21, 28, 212),
+        Some((Color::from_rgba8(56, 189, 248, 120), 1.0 * s)),
+    );
+    draw_text_onto_pixmap_styled(
+        dst,
+        text,
+        px + pad_x,
+        py + pad_y,
+        fs,
+        [241, 245, 249, 255],
         "Segoe UI",
         true,
     );

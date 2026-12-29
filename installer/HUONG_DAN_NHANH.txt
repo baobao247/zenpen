@@ -1,5 +1,5 @@
 ================================================================
-   ZenPen (betatest001) — HƯỚNG DẪN NHANH / QUICK START GUIDE
+   ZenPen (betatest002) — HƯỚNG DẪN NHANH / QUICK START GUIDE
    Windows 10/11 (x64) • 100% Rust Native • Miễn phí • Nhẹ mượt
 ================================================================
 
@@ -11,15 +11,20 @@ CÁCH CÀI ĐẶT / INSTALL:
 
 PHÍM TẮT CHÍNH / DEFAULT HOTKEYS:
   Esc hoặc Ctrl+Shift+C   : Con trỏ xuyên thấu (an toàn, thoát chế độ vẽ)
-  Ctrl+1                  : Bút vẽ (giữ Shift để kẻ đường thẳng chuẩn 15°)
+  Ctrl+1                  : Bút vẽ mượt theo tốc độ chuột (giữ Shift kẻ 15°)
   Ctrl+2                  : Bút dạ quang (không chồng màu đậm)
-  Ctrl+3                  : Tẩy nét thông minh
+  Ctrl+3                  : Tẩy nét thông minh (có vòng tròn xem trước!)
   Ctrl+4                  : Hình & Mũi tên (bấm tiếp đổi hình; Shift khóa đều)
-  Ctrl+5                  : Gõ chữ trực tiếp (hỗ trợ 100% EVKey/UniKey)
-  Ctrl+6                  : Bút laser tự mờ (Fading Ink)
+  Ctrl+5                  : Gõ chữ Studio (cửa sổ nổi hỗ trợ EVKey/UniKey!)
+                            • Enter: xong | Shift+Enter: xuống dòng
+                            • Ctrl+B: In đậm | Ctrl+P: Nền tag pill
+                            • Con lăn chuột: chỉnh cỡ chữ | Kéo tiêu đề: di chuyển
+  Ctrl+6                  : Bút laser tự mờ (đuôi sao chổi tan dần theo thời gian thực!)
+  Ctrl+Shift+F            : BẬT/TẮT chế độ TỰ PHAI DẦN cho MỌI công cụ
+                            (Bút, Dạ quang, Mũi tên, Hình, Số 1-2-3, Gõ chữ!)
   Ctrl+7                  : Đổi nền Bảng (Trong suốt / Bảng trắng / Bảng đen)
   Ctrl+8                  : Vòng sáng chuột 60–144 FPS
-                            (Chuột phải nút Vòng sáng để đổi: Halo / Stage / Kính lúp 2.2×)
+                            (Chuột phải nút Vòng sáng: Halo / Stage / Kính lúp 2.2×)
   Alt+1 .. Alt+6          : Đổi nhanh 6 màu đầu tiên
   Ctrl+Alt+← / →          : Chuyển qua lại 3 trang vẽ độc lập (Page 1/2/3)
   Ctrl+Shift+T            : Bật / Tạm dừng đồng hồ đếm ngược thuyết trình
@@ -30,12 +35,5 @@ PHÍM TẮT CHÍNH / DEFAULT HOTKEYS:
   Ctrl+Shift+S            : Chụp màn hình (tự Copy Clipboard + lưu PNG)
   Ctrl+Shift+G            : Ghost Mode (ẩn/hiện thanh công cụ)
   Ctrl+Alt+Shift+Q        : Thoát khẩn cấp
-
-MẸO NHANH:
-- Lăn con lăn chuột khi đang vẽ để chỉnh nhanh độ dày nét.
-- Bấm vào chấm màu trên thanh để mở Popout chọn màu, cỡ nét,
-  Đánh số bước 1-2-3, Viền/Phủ mờ và Nét liền/Đứt.
-- Nhấp chuột phải vào icon ZenPen ở khay hệ thống (System Tray)
-  hoặc bấm icon bánh răng để mở Cài đặt & Đổi Theme (5 chủ đề đẹp).
 
 GitHub: https://github.com/baobao247/zenpen

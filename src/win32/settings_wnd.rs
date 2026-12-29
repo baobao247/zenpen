@@ -39,6 +39,7 @@ enum SliderKind {
     ToolbarOpacity,
     SpotlightRadius,
     FadingDuration,
+    AutoFadeHold,
     HighlighterOpacity,
     CountdownMinutes,
 }
@@ -58,6 +59,8 @@ enum CtrlId {
     SpotStyle(SpotlightStyle),
     SpotColor(usize),
     ToggleRounded,
+    ToggleAutoFadeMode,
+    ToggleNaturalPen,
     Hotkey(HotkeyAction),
     ResetHotkeys,
     ToggleAutoCopy,
@@ -179,7 +182,7 @@ impl SettingsWindow {
             .map_err(|_| "register settings class failed")?;
         let s = dpi_scale.max(1.0);
         let width = (690.0 * s).round() as i32;
-        let height = (520.0 * s).round() as i32;
+        let height = (566.0 * s).round() as i32;
         let (sx, sy) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         let pos_x = ((sx - width) / 2).max(0);
         let pos_y = ((sy - height) / 2).max(0);
@@ -383,6 +386,16 @@ impl SettingsWindow {
                 self.render(cfg, conflicts);
                 SettingsAction::ConfigChanged
             }
+            CtrlId::ToggleAutoFadeMode => {
+                cfg.auto_fade_mode = !cfg.auto_fade_mode;
+                self.render(cfg, conflicts);
+                SettingsAction::ConfigChanged
+            }
+            CtrlId::ToggleNaturalPen => {
+                cfg.natural_pen_physics = !cfg.natural_pen_physics;
+                self.render(cfg, conflicts);
+                SettingsAction::ConfigChanged
+            }
             CtrlId::Hotkey(action) => {
                 self.capturing_action = Some(action);
                 self.render(cfg, conflicts);
@@ -451,6 +464,7 @@ impl SettingsWindow {
             SliderKind::ToolbarOpacity => cfg.toolbar_opacity = 0.68 + t * 0.32,
             SliderKind::SpotlightRadius => cfg.spotlight_radius = 16.0 + t * 48.0,
             SliderKind::FadingDuration => cfg.fading_duration_secs = 0.8 + t * 7.2,
+            SliderKind::AutoFadeHold => cfg.auto_fade_hold_secs = 0.4 + t * 5.6,
             SliderKind::HighlighterOpacity => cfg.highlighter_opacity = 0.15 + t * 0.55,
             SliderKind::CountdownMinutes => {
                 cfg.countdown_minutes = (1.0 + t * 59.0).round() as u32;
@@ -588,7 +602,7 @@ impl SettingsWindow {
         // Version tag at bottom of rail.
         draw_text_onto_pixmap(
             &mut pm,
-            "betatest001 • Rust",
+            "betatest002 • Rust",
             18.0 * s,
             h - 28.0 * s,
             10.5 * s,
@@ -870,13 +884,13 @@ impl SettingsWindow {
         w: f32,
     ) {
         let s = self.dpi_scale;
-        draw_text_onto_pixmap_styled(pm, st.lbl_spot_style, x, y, 12.5 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
-        y += 22.0 * s;
+        draw_text_onto_pixmap_styled(pm, st.lbl_spot_style, x, y, 12.0 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
+        y += 20.0 * s;
         let sw = (w - 16.0 * s) / 3.0;
-        self.draw_pill_btn(pm, theme, x, y, sw, 32.0 * s, st.spot_halo, cfg.spotlight_style == SpotlightStyle::Halo, CtrlId::SpotStyle(SpotlightStyle::Halo));
-        self.draw_pill_btn(pm, theme, x + sw + 8.0 * s, y, sw, 32.0 * s, st.spot_stage, cfg.spotlight_style == SpotlightStyle::StageDim, CtrlId::SpotStyle(SpotlightStyle::StageDim));
-        self.draw_pill_btn(pm, theme, x + (sw + 8.0 * s) * 2.0, y, sw, 32.0 * s, st.spot_mag, cfg.spotlight_style == SpotlightStyle::Magnifier, CtrlId::SpotStyle(SpotlightStyle::Magnifier));
-        y += 48.0 * s;
+        self.draw_pill_btn(pm, theme, x, y, sw, 30.0 * s, st.spot_halo, cfg.spotlight_style == SpotlightStyle::Halo, CtrlId::SpotStyle(SpotlightStyle::Halo));
+        self.draw_pill_btn(pm, theme, x + sw + 8.0 * s, y, sw, 30.0 * s, st.spot_stage, cfg.spotlight_style == SpotlightStyle::StageDim, CtrlId::SpotStyle(SpotlightStyle::StageDim));
+        self.draw_pill_btn(pm, theme, x + (sw + 8.0 * s) * 2.0, y, sw, 30.0 * s, st.spot_mag, cfg.spotlight_style == SpotlightStyle::Magnifier, CtrlId::SpotStyle(SpotlightStyle::Magnifier));
+        y += 42.0 * s;
 
         self.draw_slider(
             pm,
@@ -889,15 +903,15 @@ impl SettingsWindow {
             (cfg.spotlight_radius - 16.0) / 48.0,
             SliderKind::SpotlightRadius,
         );
-        y += 50.0 * s;
+        y += 46.0 * s;
 
-        draw_text_onto_pixmap_styled(pm, st.lbl_spot_color, x, y, 12.5 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
-        y += 22.0 * s;
+        draw_text_onto_pixmap_styled(pm, st.lbl_spot_color, x, y, 12.0 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
+        y += 20.0 * s;
         for (i, &c) in SPOTLIGHT_PRESETS.iter().enumerate() {
             let cx = x + i as f32 * 36.0 * s;
             let active = cfg.spotlight_color[0] == c[0] && cfg.spotlight_color[1] == c[1] && cfg.spotlight_color[2] == c[2];
             let mut pb = PathBuilder::new();
-            pb.push_circle(cx + 11.0 * s, y + 11.0 * s, 10.0 * s);
+            pb.push_circle(cx + 10.0 * s, y + 10.0 * s, 9.5 * s);
             if let Some(p) = pb.finish() {
                 let mut f = Paint::default();
                 f.set_color_rgba8(c[0], c[1], c[2], 255);
@@ -918,8 +932,9 @@ impl SettingsWindow {
                 h: 22.0 * s,
             });
         }
-        y += 40.0 * s;
+        y += 34.0 * s;
 
+        let half = (w - 18.0 * s) * 0.5;
         self.draw_slider(
             pm,
             theme,
@@ -927,11 +942,22 @@ impl SettingsWindow {
             &format!("{:.1} s", cfg.fading_duration_secs),
             x,
             y,
-            w,
+            half,
             (cfg.fading_duration_secs - 0.8) / 7.2,
             SliderKind::FadingDuration,
         );
-        y += 50.0 * s;
+        self.draw_slider(
+            pm,
+            theme,
+            st.lbl_auto_fade_hold,
+            &format!("{:.1} s", cfg.auto_fade_hold_secs),
+            x + half + 18.0 * s,
+            y,
+            half,
+            (cfg.auto_fade_hold_secs - 0.4) / 5.6,
+            SliderKind::AutoFadeHold,
+        );
+        y += 46.0 * s;
 
         self.draw_slider(
             pm,
@@ -940,25 +966,27 @@ impl SettingsWindow {
             &format!("{:.0}%", cfg.highlighter_opacity * 100.0),
             x,
             y,
-            w,
+            half,
             (cfg.highlighter_opacity - 0.15) / 0.55,
             SliderKind::HighlighterOpacity,
         );
-        y += 50.0 * s;
-
         self.draw_slider(
             pm,
             theme,
             st.lbl_timer_min,
             &format!("{} min", cfg.countdown_minutes),
-            x,
+            x + half + 18.0 * s,
             y,
-            w,
+            half,
             (cfg.countdown_minutes.saturating_sub(1) as f32) / 59.0,
             SliderKind::CountdownMinutes,
         );
-        y += 52.0 * s;
+        y += 50.0 * s;
 
+        self.draw_toggle_row(pm, theme, st.lbl_auto_fade_mode, x, y, w, cfg.auto_fade_mode, CtrlId::ToggleAutoFadeMode);
+        y += 48.0 * s;
+        self.draw_toggle_row(pm, theme, st.lbl_natural_pen, x, y, w, cfg.natural_pen_physics, CtrlId::ToggleNaturalPen);
+        y += 48.0 * s;
         self.draw_toggle_row(pm, theme, st.lbl_rounded_rect, x, y, w, cfg.shape_rounded_rect, CtrlId::ToggleRounded);
     }
 
