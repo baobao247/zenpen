@@ -200,6 +200,8 @@ pub struct ToolbarWindow {
     pub hover_slot: Option<ToolbarSlot>,
     pub hover_popout: Option<PopoutItem>,
     dragging: bool,
+    compact_pressing: bool,
+    compact_dragged: bool,
     drag_anchor: (i32, i32),
     win_anchor: (i32, i32),
     visible: bool,
@@ -290,6 +292,8 @@ impl ToolbarWindow {
             hover_slot: None,
             hover_popout: None,
             dragging: false,
+            compact_pressing: false,
+            compact_dragged: false,
             drag_anchor: (0, 0),
             win_anchor: (x, y),
             visible: false,
@@ -331,9 +335,22 @@ impl ToolbarWindow {
         let mut pt = POINT { x: 0, y: 0 };
         unsafe { GetCursorPos(&mut pt) };
         self.dragging = true;
+        self.compact_pressing = false;
+        self.compact_dragged = false;
         self.drag_anchor = (pt.x, pt.y);
         self.win_anchor = (self.pos_x, self.pos_y);
         self.hide_tooltip();
+        unsafe { SetCapture(self.hwnd) };
+    }
+
+    pub fn begin_compact_press(&mut self) {
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut pt) };
+        self.compact_pressing = true;
+        self.compact_dragged = false;
+        self.dragging = false;
+        self.drag_anchor = (pt.x, pt.y);
+        self.win_anchor = (self.pos_x, self.pos_y);
         unsafe { SetCapture(self.hwnd) };
     }
 
@@ -344,13 +361,36 @@ impl ToolbarWindow {
         strings: Strings,
         theme: &ThemePalette,
     ) -> bool {
-        if !self.dragging {
+        if !self.dragging && !self.compact_pressing {
             return false;
         }
         let mut pt = POINT { x: 0, y: 0 };
         unsafe { GetCursorPos(&mut pt) };
-        let nx = self.win_anchor.0 + (pt.x - self.drag_anchor.0);
-        let ny = self.win_anchor.1 + (pt.y - self.drag_anchor.1);
+        let dx = pt.x - self.drag_anchor.0;
+        let dy = pt.y - self.drag_anchor.1;
+        if self.compact_pressing && !self.dragging {
+            let threshold = (5.0 * self.dpi_scale).round() as i32;
+            if dx.abs().max(dy.abs()) < threshold {
+                return true;
+            }
+            self.dragging = true;
+            self.compact_dragged = true;
+            self.hide_tooltip();
+        }
+        let mut nx = self.win_anchor.0 + dx;
+        let mut ny = self.win_anchor.1 + dy;
+        // Gentle magnetic edge snap within 14px margin.
+        let snap = (14.0 * self.dpi_scale).round() as i32;
+        if (nx - vs.x).abs() <= snap {
+            nx = vs.x + snap;
+        } else if (vs.x + vs.width - (nx + self.width)).abs() <= snap {
+            nx = vs.x + vs.width - self.width - snap;
+        }
+        if (ny - vs.y).abs() <= snap {
+            ny = vs.y + snap;
+        } else if (vs.y + vs.height - (ny + self.height)).abs() <= snap {
+            ny = vs.y + vs.height - self.height - snap;
+        }
         let (cx, cy) = vs.clamp_window_pos(nx, ny, self.width, self.height);
         if cx != self.pos_x || cy != self.pos_y {
             self.pos_x = cx;
@@ -371,6 +411,20 @@ impl ToolbarWindow {
             }
         }
         true
+    }
+
+    /// Returns `Some(true)` if the collapsed orb was dragged, `Some(false)` if clicked,
+    /// or `None` if no compact press was active.
+    pub fn end_compact_press(&mut self) -> Option<bool> {
+        if !self.compact_pressing {
+            return None;
+        }
+        let was_dragged = self.compact_dragged;
+        self.compact_pressing = false;
+        self.compact_dragged = false;
+        self.dragging = false;
+        unsafe { ReleaseCapture() };
+        Some(was_dragged)
     }
 
     pub fn end_drag(&mut self) -> bool {

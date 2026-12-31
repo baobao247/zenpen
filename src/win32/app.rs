@@ -35,12 +35,11 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, PostQuitMessage, TranslateMessage, HWND_MESSAGE, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
+    GetSystemMetrics, PostQuitMessage, ShowWindow, TranslateMessage, HWND_MESSAGE, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNA, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
 };
 
 const MSG_CLASS: &str = "ZenPen_MessageHost";
-const UNIVERSAL_FADE_OUT_SECS: f32 = 1.65;
 
 fn default_toolbar_position(
     vscreen: VirtualScreen,
@@ -197,6 +196,9 @@ pub struct AppController {
     toast: Option<CanvasToast>,
     timer: CountdownTimer,
     snip_snapshot: Option<ScreenSnapshot>,
+    snip_delay_until: Option<Instant>,
+    snip_last_delay_shown: u32,
+    snip_copy_only: bool,
 }
 
 impl AppController {
@@ -300,6 +302,9 @@ impl AppController {
                 last_tick: Instant::now(),
             },
             snip_snapshot: None,
+            snip_delay_until: None,
+            snip_last_delay_shown: 0,
+            snip_copy_only: false,
         };
         controller.render_canvas(None);
         controller.render_toolbar();
@@ -380,7 +385,7 @@ impl AppController {
         let faded = self.state.push_or_fade_item_styled(
             item,
             self.config.auto_fade_hold_secs,
-            UNIVERSAL_FADE_OUT_SECS,
+            self.config.auto_fade_duration_secs,
             self.config.fade_style,
         );
         if faded {
@@ -406,6 +411,7 @@ impl AppController {
             || !self.state.fading_items.is_empty()
             || self.brush_ring.as_ref().is_some_and(|r| now < r.expires_at)
             || self.toast.as_ref().is_some_and(|t| now < t.expires_at)
+            || self.snip_delay_until.is_some()
             || self.timer.running;
         self.canvas.set_anim_timer(active);
     }
@@ -437,7 +443,7 @@ impl AppController {
     }
 
     fn active_cursor_preview(&self) -> Option<CursorPreview> {
-        if self.snip_active() || !matches!(self.drag, DragState::None) {
+        if self.snip_active() || !matches!(self.drag, DragState::None) || self.brush_ring.is_some() {
             return None;
         }
         let (x, y) = self.hover_cursor?;
@@ -834,6 +840,20 @@ impl AppController {
         if self.snip_active() {
             return;
         }
+        if self.config.screenshot_delay_secs > 0 {
+            let secs = self.config.screenshot_delay_secs;
+            self.snip_delay_until = Some(Instant::now() + Duration::from_secs(secs as u64));
+            self.snip_last_delay_shown = secs;
+            let msg = format!("{} {secs} s...", self.strings().toast_delay_fmt);
+            self.show_toast(msg);
+            return;
+        }
+        self.begin_snip_capture_now();
+    }
+
+    fn begin_snip_capture_now(&mut self) {
+        self.snip_delay_until = None;
+        self.snip_copy_only = false;
         self.text_editor = None;
         self.toolbar.close_popout();
         self.toolbar.hide_tooltip();
@@ -842,8 +862,14 @@ impl AppController {
             self.toolbar.set_visible(false);
         }
         self.spotlight.hide_temporarily();
+        if !self.config.screenshot_include_ink {
+            unsafe { ShowWindow(self.canvas.hwnd, SW_HIDE) };
+        }
         unsafe { windows_sys::Win32::Graphics::Gdi::UpdateWindow(self.canvas.hwnd) };
         let snap = ScreenSnapshot::capture_virtual_screen(self.vscreen);
+        if !self.config.screenshot_include_ink {
+            unsafe { ShowWindow(self.canvas.hwnd, SW_SHOWNA) };
+        }
         match snap {
             Ok(s) => {
                 self.snip_snapshot = Some(s);
@@ -865,6 +891,8 @@ impl AppController {
 
     pub fn cancel_snip(&mut self) {
         self.snip_snapshot = None;
+        self.snip_delay_until = None;
+        self.snip_copy_only = false;
         self.drag = DragState::None;
         let ct = self.state.tool.is_click_through() && self.state.board_mode == BoardMode::Transparent;
         self.canvas.set_click_through(ct);
@@ -884,10 +912,21 @@ impl AppController {
         self.finish_snip_rect(0, 0, w, h);
     }
 
+    pub fn confirm_snip_copy_only(&mut self) {
+        let Some(snap) = &self.snip_snapshot else {
+            return;
+        };
+        self.snip_copy_only = true;
+        let (w, h) = (snap.width, snap.height);
+        self.finish_snip_rect(0, 0, w, h);
+    }
+
     fn finish_snip_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
         let Some(snap) = self.snip_snapshot.take() else {
             return;
         };
+        let copy_only = self.snip_copy_only;
+        self.snip_copy_only = false;
         self.drag = DragState::None;
         let cropped = snap.crop(x0, y0, x1, y1);
         let ct = self.state.tool.is_click_through() && self.state.board_mode == BoardMode::Transparent;
@@ -899,18 +938,26 @@ impl AppController {
         self.spotlight.restore_after_capture();
 
         if let Some((cw, ch, rgba)) = cropped {
-            let copied = if self.config.auto_copy_clipboard {
+            let copied = if self.config.auto_copy_clipboard || copy_only {
                 copy_rgba_to_clipboard(self.msg_hwnd, cw, ch, &rgba)
             } else {
                 false
             };
-            let saved = save_rgba_png(&self.config.screenshot_dir, cw, ch, &rgba).is_ok();
-            if saved {
-                let msg = if copied {
-                    self.strings().toast_saved_copied
-                } else {
-                    self.strings().toast_saved_only
-                };
+            let saved = if self.config.screenshot_save_file && !copy_only {
+                save_rgba_png(&self.config.screenshot_dir, cw, ch, &rgba).is_ok()
+            } else {
+                false
+            };
+            if saved && copied {
+                let msg = self.strings().toast_saved_copied;
+                self.show_toast(msg);
+                return;
+            } else if saved {
+                let msg = self.strings().toast_saved_only;
+                self.show_toast(msg);
+                return;
+            } else if copied {
+                let msg = self.strings().toast_copied_only;
                 self.show_toast(msg);
                 return;
             }
@@ -954,12 +1001,14 @@ impl AppController {
             }
             Tool::FadingInk => {
                 let p = StrokePoint::new(x, y, self.hw_pen_pressure.unwrap_or(1.0));
-                let fs = FadingStroke::from_timed_points(
+                let fs = FadingStroke::from_timed_points_styled(
                     vec![p],
                     vec![now],
                     self.state.color,
                     self.state.effective_width(),
                     self.config.fading_duration_secs,
+                    self.config.laser_style,
+                    self.config.laser_width_scale,
                 );
                 let idx = self.state.fading_strokes.len();
                 self.state.fading_strokes.push(fs);
@@ -1027,6 +1076,14 @@ impl AppController {
         let now = Instant::now();
         match &mut self.drag {
             DragState::None => {
+                // Keep brush-resize ring gliding smoothly with the mouse cursor across all tools!
+                if let Some(ring) = &mut self.brush_ring {
+                    ring.x = x;
+                    ring.y = y;
+                    self.hover_cursor = Some((x, y));
+                    self.render_canvas(None);
+                    return;
+                }
                 // Lightweight hover cursor ring for Eraser / Pen / Highlighter.
                 if matches!(
                     self.state.tool,
@@ -1136,7 +1193,19 @@ impl AppController {
                 }
             }
             DragState::Snip { start, cur } => {
-                if start.is_some() {
+                if let Some(s) = *start {
+                    if shift {
+                        let dx = x - s.0;
+                        let dy = y - s.1;
+                        let side = dx.abs().max(dy.abs());
+                        let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+                        let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+                        *cur = (s.0 + side * sx, s.1 + side * sy);
+                    } else {
+                        *cur = (x, y);
+                    }
+                    self.render_snip_frame();
+                } else {
                     *cur = (x, y);
                     self.render_snip_frame();
                 }
@@ -1256,12 +1325,13 @@ impl AppController {
         self.state.adjust_brush_width_by_wheel(steps);
         let lx = (screen_x - self.vscreen.x) as f32;
         let ly = (screen_y - self.vscreen.y) as f32;
+        self.hover_cursor = Some((lx, ly));
         self.brush_ring = Some(BrushRing {
             x: lx,
             y: ly,
             diameter: self.state.effective_width(),
             color: self.state.color,
-            expires_at: Instant::now() + Duration::from_millis(750),
+            expires_at: Instant::now() + Duration::from_millis(850),
         });
         self.ensure_anim_timer();
         self.render_canvas(None);
@@ -1380,12 +1450,31 @@ impl AppController {
             }
         }
 
+        if let Some(target) = self.snip_delay_until {
+            if now >= target {
+                self.snip_delay_until = None;
+                self.begin_snip_capture_now();
+                return;
+            }
+            let rem = target.saturating_duration_since(now).as_secs_f32().ceil() as u32;
+            if rem < self.snip_last_delay_shown && rem > 0 {
+                self.snip_last_delay_shown = rem;
+                let msg = format!("{} {rem} s...", self.strings().toast_delay_fmt);
+                self.toast = Some(CanvasToast {
+                    text: msg,
+                    expires_at: now + Duration::from_millis(1200),
+                });
+                changed = true;
+            }
+        }
+
         if changed {
             self.render_canvas(None);
         }
         if !still_fading
             && self.brush_ring.is_none()
             && self.toast.is_none()
+            && self.snip_delay_until.is_none()
             && !self.timer.running
         {
             self.canvas.set_anim_timer(false);
@@ -1493,10 +1582,15 @@ impl AppController {
                 let _ = self.config.save();
             }
             ToolbarSlot::Collapse => {
-                self.config.compact_mode = !self.config.compact_mode;
-                self.toolbar.close_popout();
-                self.render_toolbar();
-                let _ = self.config.save();
+                if self.config.compact_mode {
+                    // Dragging the collapsed orb moves it; a quick click expands it back!
+                    self.toolbar.begin_compact_press();
+                } else {
+                    self.config.compact_mode = true;
+                    self.toolbar.close_popout();
+                    self.render_toolbar();
+                    let _ = self.config.save();
+                }
             }
             ToolbarSlot::Settings => {
                 self.toolbar.close_popout();
@@ -1525,6 +1619,20 @@ impl AppController {
     }
 
     pub fn on_toolbar_mouse_up(&mut self) {
+        if let Some(was_dragged) = self.toolbar.end_compact_press() {
+            if was_dragged {
+                self.config.toolbar_x = self.toolbar.pos_x;
+                self.config.toolbar_y = self.toolbar.pos_y;
+            } else {
+                self.config.compact_mode = false;
+                self.toolbar.close_popout();
+                self.render_toolbar();
+                self.config.toolbar_x = self.toolbar.pos_x;
+                self.config.toolbar_y = self.toolbar.pos_y;
+            }
+            let _ = self.config.save();
+            return;
+        }
         if self.toolbar.end_drag() {
             self.config.toolbar_x = self.toolbar.pos_x;
             self.config.toolbar_y = self.toolbar.pos_y;
@@ -1716,6 +1824,16 @@ impl AppController {
                     self.strings().toast_shortcuts_err
                 };
                 self.show_toast(msg);
+            }
+            SettingsAction::BrowseShotsFolder => {
+                let owner = self.settings.as_ref().map(|s| s.hwnd).unwrap_or(self.msg_hwnd);
+                if let Some(path) = crate::win32::screenshot::browse_for_folder(owner, self.strings().lbl_shots_dir) {
+                    self.config.screenshot_dir = path;
+                    let _ = self.config.save();
+                    if let Some(ref mut dlg) = self.settings {
+                        dlg.render(&self.config, &self.hotkeys.conflicts);
+                    }
+                }
             }
             SettingsAction::OpenShotsFolder => self.open_screenshots_folder(),
             SettingsAction::ResetAllDefaults => {

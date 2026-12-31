@@ -1,26 +1,36 @@
-# ZenPen (`betatest003`)
+# ZenPen (`betatest004`)
 
-[![Release](https://img.shields.io/badge/release-betatest003-38bdf8?style=flat-square)](https://github.com/baobao247/zenpen/releases/tag/betatest003)
+[![Release](https://img.shields.io/badge/release-betatest004-38bdf8?style=flat-square)](https://github.com/baobao247/zenpen/releases/tag/betatest004)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0f172a?style=flat-square)](https://github.com/baobao247/zenpen)
 [![Built with Rust](https://img.shields.io/badge/built%20with-100%25%20Pure%20Rust-f97316?style=flat-square)](https://www.rust-lang.org/)
 
 Phần mềm vẽ, đánh dấu & thuyết trình trực tiếp trên màn hình **Windows 10/11**, tối giản, siêu nhẹ (**~1.4 MB**), viết bằng **100% Rust thuần** (`tiny-skia` + Win32 native + GDI+), lấy cảm hứng từ **Epic Pen (Basic + Pro)** và **ppInk / ScreenBrush**.
 
-> **[Tải ngay ZenPen `betatest003` tại GitHub Releases](https://github.com/baobao247/zenpen/releases/tag/betatest003)**
+> **[Tải ngay ZenPen `betatest004` tại GitHub Releases](https://github.com/baobao247/zenpen/releases/tag/betatest004)**
 
 ---
 
 ## Cài đặt dễ dàng (Không cần quyền Admin)
 
 ### Cách 1 — Chạy ngay (Portable 1 file duy nhất)
-1. Tải `ZenPen.exe` từ trang [Releases](https://github.com/baobao247/zenpen/releases/tag/betatest003).
+1. Tải `ZenPen.exe` từ trang [Releases](https://github.com/baobao247/zenpen/releases/tag/betatest004).
 2. Nhấp đúp `ZenPen.exe` là dùng ngay (icon đã nhúng sẵn trong `.exe`, không cần DLL hay Visual C++).
 
 ### Cách 2 — Cài đặt chuẩn kèm Shortcut Desktop & Start Menu
-1. Tải `ZenPen-betatest003-Windows-x64.zip` và giải nén.
+1. Tải `ZenPen-betatest004-Windows-x64.zip` và giải nén.
 2. Chạy **`Install_ZenPen.bat`** — tự cài vào `%LOCALAPPDATA%\ZenPen\`, tạo shortcut **Desktop & Start Menu**, áp dụng cấu hình mặc định tối ưu và mở app ngay!
 3. Muốn gỡ? Chạy **`Uninstall_ZenPen.bat`**.
-4. Muốn đưa mọi cài đặt về mặc định tối ưu? Mở **Cài đặt → Hệ thống → Đặt lại toàn bộ về mặc định tối ưu** (hoặc chạy `ZenPen.exe --reset-config`).
+4. Muốn đưa mọi cài đặt về mặc định tối ưu? Mở **Cài đặt → Hệ thống → Đặt lại mặc định tối ưu** (hoặc chạy `ZenPen.exe --reset-config`).
+
+---
+
+## Điểm mới nổi bật trong `betatest004`
+
+- **Bút Laser liền mạch 100% không chấm tròn (`Ctrl+6`) + 3 kiểu tia:** Chuyển sang **dual max-coverage alpha mask** + đường cong Bézier mượt với mốc thời gian nội suy — xóa sạch hiện tượng đốm tròn chồng màu ở điểm nối! Chọn ngay **`Neon Glow` / `Tia gọn` / `Sao chổi`** và chỉnh **Độ dày tia Laser (`0.6×–2.2×`)** trong **Cài đặt → Công cụ**.
+- **Vòng tròn chỉnh cỡ bút chạy theo chuột thời gian thực:** Khi lăn chuột đổi cỡ bút/dạ quang/tẩy, vòng tròn hai viền tương phản kèm nhãn `px` bám mượt theo con trỏ chuột (không còn đứng yên!).
+- **Tự phai mượt tự nhiên, không giật hình (`Zero-Pop Fade`):** Đồng nhất đường cong Bézier (`sample_smooth_stroke`) giữa nét vẽ & lúc phai, khóa cố định độ dày khi bắt đầu tan, mở rộng dải tan mềm (`TRAIL_W = 0.52`) với **C2 quintic smootherstep** và thêm thanh chỉnh **Thời gian tan mờ (`0.6s–4.0s`)**.
+- **Chụp màn hình Studio nâng cao (`Ctrl+Shift+S`):** Bổ sung lưới **Crosshair** canh pixel, 4 ngoặc góc **L-bracket**, giữ **`Shift`** kéo hình vuông `1:1`, nhấn **`C`** copy nhanh vào Clipboard không lưu file, **độ trễ chụp (`0s / 2s / 3s / 5s`)**, bật/tắt **lưu PNG**, bật/tắt **bao gồm nét vẽ ZenPen** và nút **`Chọn...`** thư mục lưu native.
+- **Nút tròn thu gọn kéo thả tự do (`Draggable Floating Orb`):** Khi thu gọn thanh công cụ, kéo để di chuyển nút tròn tự do (tự bám mép 14px), nhấp nhẹ để bung thanh lại đúng vị trí an toàn trong màn hình!
 
 ---
 

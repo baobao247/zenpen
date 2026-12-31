@@ -109,6 +109,18 @@ unsafe extern "system" fn canvas_proc(
                     return 0;
                 }
             }
+            if vk == b'C' as u16 {
+                let mut handled = false;
+                app::with_app(|a| {
+                    if a.snip_active() {
+                        a.confirm_snip_copy_only();
+                        handled = true;
+                    }
+                });
+                if handled {
+                    return 0;
+                }
+            }
             if ctrl && vk == VK_Z {
                 app::with_app(|a| a.action_undo());
                 return 0;

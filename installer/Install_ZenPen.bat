@@ -1,8 +1,8 @@
 @echo off
 chcp 65001 >nul
-title Cai dat ZenPen betatest003
+title Cai dat ZenPen betatest004
 echo ============================================
-echo   ZenPen betatest003 - User Installer
+echo   ZenPen betatest004 - User Installer
 echo   Khong can quyen Admin / Zero Admin needed
 echo ============================================
 echo.
@@ -35,12 +35,12 @@ echo [2/3] Da tao shortcut tren Desktop va Start Menu!
 
 if not exist "%CFG%" (
     "%DEST%\ZenPen.exe" --reset-config
-    echo [3/3] Da khoi tao cau hinh mac dinh toi uu (betatest003)!
+    echo [3/3] Da khoi tao cau hinh mac dinh toi uu (betatest004)!
 ) else (
-    choice /C YN /N /T 5 /D Y /M "Ap dung cai dat mac dinh toi uu moi (betatest003)? [Y/N, mac dinh Y sau 5s]: "
+    choice /C YN /N /T 5 /D Y /M "Ap dung cai dat mac dinh toi uu moi (betatest004)? [Y/N, mac dinh Y sau 5s]: "
     if not errorlevel 2 (
         "%DEST%\ZenPen.exe" --reset-config
-        echo [3/3] Da ap dung cai dat mac dinh toi uu (betatest003)!
+        echo [3/3] Da ap dung cai dat mac dinh toi uu (betatest004)!
     ) else (
         echo [3/3] Da giu nguyen cau hinh cu cua ban.
     )

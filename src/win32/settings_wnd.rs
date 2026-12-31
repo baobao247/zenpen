@@ -1,5 +1,5 @@
 use crate::config::{
-    AppConfig, FadeStyle, HotkeyAction, HotkeySpec, Language, SpotlightStyle, Strings,
+    AppConfig, FadeStyle, HotkeyAction, HotkeySpec, Language, LaserStyle, SpotlightStyle, Strings,
     ThemePalette, ThemePreset, ToolbarOrientation, ACCENT_PRESETS, MOD_ALT_FLAG, MOD_CTRL_FLAG,
     MOD_SHIFT_FLAG,
 };
@@ -40,7 +40,9 @@ enum SliderKind {
     ToolbarOpacity,
     SpotlightRadius,
     FadingDuration,
+    LaserWidth,
     AutoFadeHold,
+    AutoFadeDuration,
     HighlighterOpacity,
     CountdownMinutes,
 }
@@ -59,6 +61,7 @@ enum CtrlId {
     Lang(Language),
     SpotStyle(SpotlightStyle),
     SpotColor(usize),
+    LaserStyle(LaserStyle),
     ToggleRounded,
     ToggleAutoFadeMode,
     FadeStyle(FadeStyle),
@@ -67,8 +70,12 @@ enum CtrlId {
     Hotkey(HotkeyAction),
     ResetHotkeys,
     ToggleAutoCopy,
+    ToggleSavePng,
+    ToggleShotIncludeInk,
+    ShotDelay(u32),
     ToggleStartup,
     CreateShortcuts,
+    BrowseShotsFolder,
     OpenShotsFolder,
     ResetAllDefaults,
 }
@@ -90,6 +97,7 @@ pub enum SettingsAction {
     HotkeysChanged,
     StartupToggled(bool),
     CreateShortcuts,
+    BrowseShotsFolder,
     OpenShotsFolder,
     ResetAllDefaults,
 }
@@ -186,8 +194,8 @@ impl SettingsWindow {
         register_window_class(SETTINGS_CLASS, Some(settings_proc))
             .map_err(|_| "register settings class failed")?;
         let s = dpi_scale.max(1.0);
-        let width = (690.0 * s).round() as i32;
-        let height = (618.0 * s).round() as i32;
+        let width = (720.0 * s).round() as i32;
+        let height = (626.0 * s).round() as i32;
         let (sx, sy) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         let pos_x = ((sx - width) / 2).max(0);
         let pos_y = ((sy - height) / 2).max(0);
@@ -378,6 +386,11 @@ impl SettingsWindow {
                 self.render(cfg, conflicts);
                 SettingsAction::ConfigChanged
             }
+            CtrlId::LaserStyle(ls) => {
+                cfg.laser_style = ls;
+                self.render(cfg, conflicts);
+                SettingsAction::ConfigChanged
+            }
             CtrlId::SpotColor(i) => {
                 if let Some(&c) = SPOTLIGHT_PRESETS.get(i) {
                     cfg.spotlight_color = c;
@@ -429,6 +442,21 @@ impl SettingsWindow {
                 self.render(cfg, conflicts);
                 SettingsAction::ConfigChanged
             }
+            CtrlId::ToggleSavePng => {
+                cfg.screenshot_save_file = !cfg.screenshot_save_file;
+                self.render(cfg, conflicts);
+                SettingsAction::ConfigChanged
+            }
+            CtrlId::ToggleShotIncludeInk => {
+                cfg.screenshot_include_ink = !cfg.screenshot_include_ink;
+                self.render(cfg, conflicts);
+                SettingsAction::ConfigChanged
+            }
+            CtrlId::ShotDelay(secs) => {
+                cfg.screenshot_delay_secs = secs;
+                self.render(cfg, conflicts);
+                SettingsAction::ConfigChanged
+            }
             CtrlId::ToggleStartup => {
                 let next = !cfg.launch_at_startup;
                 cfg.launch_at_startup = next;
@@ -436,6 +464,7 @@ impl SettingsWindow {
                 SettingsAction::StartupToggled(next)
             }
             CtrlId::CreateShortcuts => SettingsAction::CreateShortcuts,
+            CtrlId::BrowseShotsFolder => SettingsAction::BrowseShotsFolder,
             CtrlId::OpenShotsFolder => SettingsAction::OpenShotsFolder,
             CtrlId::ResetAllDefaults => SettingsAction::ResetAllDefaults,
         }
@@ -482,7 +511,9 @@ impl SettingsWindow {
             SliderKind::ToolbarOpacity => cfg.toolbar_opacity = 0.68 + t * 0.32,
             SliderKind::SpotlightRadius => cfg.spotlight_radius = 16.0 + t * 48.0,
             SliderKind::FadingDuration => cfg.fading_duration_secs = 0.8 + t * 7.2,
+            SliderKind::LaserWidth => cfg.laser_width_scale = 0.6 + t * 1.6,
             SliderKind::AutoFadeHold => cfg.auto_fade_hold_secs = 0.4 + t * 5.6,
+            SliderKind::AutoFadeDuration => cfg.auto_fade_duration_secs = 0.6 + t * 3.4,
             SliderKind::HighlighterOpacity => cfg.highlighter_opacity = 0.15 + t * 0.55,
             SliderKind::CountdownMinutes => {
                 cfg.countdown_minutes = (1.0 + t * 59.0).round() as u32;
@@ -620,7 +651,7 @@ impl SettingsWindow {
         // Version tag at bottom of rail.
         draw_text_onto_pixmap(
             &mut pm,
-            "betatest003 • Rust",
+            "betatest004 • Rust",
             18.0 * s,
             h - 28.0 * s,
             10.5 * s,
@@ -902,14 +933,18 @@ impl SettingsWindow {
         w: f32,
     ) {
         let s = self.dpi_scale;
-        draw_text_onto_pixmap_styled(pm, st.lbl_spot_style, x, y, 12.0 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
-        y += 20.0 * s;
-        let sw = (w - 16.0 * s) / 3.0;
-        self.draw_pill_btn(pm, theme, x, y, sw, 30.0 * s, st.spot_halo, cfg.spotlight_style == SpotlightStyle::Halo, CtrlId::SpotStyle(SpotlightStyle::Halo));
-        self.draw_pill_btn(pm, theme, x + sw + 8.0 * s, y, sw, 30.0 * s, st.spot_stage, cfg.spotlight_style == SpotlightStyle::StageDim, CtrlId::SpotStyle(SpotlightStyle::StageDim));
-        self.draw_pill_btn(pm, theme, x + (sw + 8.0 * s) * 2.0, y, sw, 30.0 * s, st.spot_mag, cfg.spotlight_style == SpotlightStyle::Magnifier, CtrlId::SpotStyle(SpotlightStyle::Magnifier));
-        y += 42.0 * s;
+        let half = (w - 18.0 * s) * 0.5;
 
+        // 1. Spotlight Style
+        draw_text_onto_pixmap_styled(pm, st.lbl_spot_style, x, y, 12.0 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
+        y += 18.0 * s;
+        let sw = (w - 16.0 * s) / 3.0;
+        self.draw_pill_btn(pm, theme, x, y, sw, 28.0 * s, st.spot_halo, cfg.spotlight_style == SpotlightStyle::Halo, CtrlId::SpotStyle(SpotlightStyle::Halo));
+        self.draw_pill_btn(pm, theme, x + sw + 8.0 * s, y, sw, 28.0 * s, st.spot_stage, cfg.spotlight_style == SpotlightStyle::StageDim, CtrlId::SpotStyle(SpotlightStyle::StageDim));
+        self.draw_pill_btn(pm, theme, x + (sw + 8.0 * s) * 2.0, y, sw, 28.0 * s, st.spot_mag, cfg.spotlight_style == SpotlightStyle::Magnifier, CtrlId::SpotStyle(SpotlightStyle::Magnifier));
+        y += 38.0 * s;
+
+        // 2. Spotlight Radius + Color swatches (2-column row)
         self.draw_slider(
             pm,
             theme,
@@ -917,19 +952,18 @@ impl SettingsWindow {
             &format!("{:.0} px", cfg.spotlight_radius),
             x,
             y,
-            w,
+            half,
             (cfg.spotlight_radius - 16.0) / 48.0,
             SliderKind::SpotlightRadius,
         );
-        y += 46.0 * s;
-
-        draw_text_onto_pixmap_styled(pm, st.lbl_spot_color, x, y, 12.0 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
-        y += 20.0 * s;
+        let col_rx = x + half + 18.0 * s;
+        draw_text_onto_pixmap_styled(pm, st.lbl_spot_color, col_rx, y, 12.0 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
+        let sy_sw = y + 20.0 * s;
         for (i, &c) in SPOTLIGHT_PRESETS.iter().enumerate() {
-            let cx = x + i as f32 * 36.0 * s;
+            let cx = col_rx + i as f32 * 34.0 * s;
             let active = cfg.spotlight_color[0] == c[0] && cfg.spotlight_color[1] == c[1] && cfg.spotlight_color[2] == c[2];
             let mut pb = PathBuilder::new();
-            pb.push_circle(cx + 10.0 * s, y + 10.0 * s, 9.5 * s);
+            pb.push_circle(cx + 10.0 * s, sy_sw + 10.0 * s, 9.5 * s);
             if let Some(p) = pb.finish() {
                 let mut f = Paint::default();
                 f.set_color_rgba8(c[0], c[1], c[2], 255);
@@ -945,14 +979,21 @@ impl SettingsWindow {
             self.hits.push(HitRect {
                 id: CtrlId::SpotColor(i),
                 x: cx,
-                y,
+                y: sy_sw,
                 w: 22.0 * s,
                 h: 22.0 * s,
             });
         }
-        y += 34.0 * s;
+        y += 48.0 * s;
 
-        let half = (w - 18.0 * s) * 0.5;
+        // 3. Laser Style + Thickness/Duration
+        draw_text_onto_pixmap_styled(pm, st.lbl_laser_style, x, y, 12.0 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
+        y += 18.0 * s;
+        self.draw_pill_btn(pm, theme, x, y, sw, 28.0 * s, st.laser_neon, cfg.laser_style == LaserStyle::NeonGlow, CtrlId::LaserStyle(LaserStyle::NeonGlow));
+        self.draw_pill_btn(pm, theme, x + sw + 8.0 * s, y, sw, 28.0 * s, st.laser_crisp, cfg.laser_style == LaserStyle::CrispBeam, CtrlId::LaserStyle(LaserStyle::CrispBeam));
+        self.draw_pill_btn(pm, theme, x + (sw + 8.0 * s) * 2.0, y, sw, 28.0 * s, st.laser_comet, cfg.laser_style == LaserStyle::CometTaper, CtrlId::LaserStyle(LaserStyle::CometTaper));
+        y += 38.0 * s;
+
         self.draw_slider(
             pm,
             theme,
@@ -967,16 +1008,49 @@ impl SettingsWindow {
         self.draw_slider(
             pm,
             theme,
+            st.lbl_laser_width,
+            &format!("{:.1}×", cfg.laser_width_scale),
+            col_rx,
+            y,
+            half,
+            (cfg.laser_width_scale - 0.6) / 1.6,
+            SliderKind::LaserWidth,
+        );
+        y += 48.0 * s;
+
+        // 4. Auto-Fade Style + Hold/Fade Duration
+        draw_text_onto_pixmap_styled(pm, st.lbl_fade_style, x, y, 12.0 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
+        y += 18.0 * s;
+        let fw = (w - 8.0 * s) * 0.5;
+        self.draw_pill_btn(pm, theme, x, y, fw, 28.0 * s, st.fade_head_to_tail, cfg.fade_style == FadeStyle::HeadToTail, CtrlId::FadeStyle(FadeStyle::HeadToTail));
+        self.draw_pill_btn(pm, theme, x + fw + 8.0 * s, y, fw, 28.0 * s, st.fade_uniform, cfg.fade_style == FadeStyle::Uniform, CtrlId::FadeStyle(FadeStyle::Uniform));
+        y += 38.0 * s;
+
+        self.draw_slider(
+            pm,
+            theme,
             st.lbl_auto_fade_hold,
             &format!("{:.1} s", cfg.auto_fade_hold_secs),
-            x + half + 18.0 * s,
+            x,
             y,
             half,
             (cfg.auto_fade_hold_secs - 0.4) / 5.6,
             SliderKind::AutoFadeHold,
         );
-        y += 46.0 * s;
+        self.draw_slider(
+            pm,
+            theme,
+            st.lbl_auto_fade_dur,
+            &format!("{:.1} s", cfg.auto_fade_duration_secs),
+            col_rx,
+            y,
+            half,
+            (cfg.auto_fade_duration_secs - 0.6) / 3.4,
+            SliderKind::AutoFadeDuration,
+        );
+        y += 48.0 * s;
 
+        // 5. Highlighter & Timer
         self.draw_slider(
             pm,
             theme,
@@ -993,57 +1067,22 @@ impl SettingsWindow {
             theme,
             st.lbl_timer_min,
             &format!("{} min", cfg.countdown_minutes),
-            x + half + 18.0 * s,
+            col_rx,
             y,
             half,
             (cfg.countdown_minutes.saturating_sub(1) as f32) / 59.0,
             SliderKind::CountdownMinutes,
         );
-        y += 46.0 * s;
+        y += 48.0 * s;
 
-        draw_text_onto_pixmap_styled(pm, st.lbl_fade_style, x, y, 12.0 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
-        y += 18.0 * s;
-        let fw = (w - 8.0 * s) * 0.5;
-        self.draw_pill_btn(
-            pm,
-            theme,
-            x,
-            y,
-            fw,
-            28.0 * s,
-            st.fade_head_to_tail,
-            cfg.fade_style == FadeStyle::HeadToTail,
-            CtrlId::FadeStyle(FadeStyle::HeadToTail),
-        );
-        self.draw_pill_btn(
-            pm,
-            theme,
-            x + fw + 8.0 * s,
-            y,
-            fw,
-            28.0 * s,
-            st.fade_uniform,
-            cfg.fade_style == FadeStyle::Uniform,
-            CtrlId::FadeStyle(FadeStyle::Uniform),
-        );
-        y += 38.0 * s;
-
-        self.draw_toggle_row(pm, theme, st.lbl_auto_fade_mode, x, y, w, cfg.auto_fade_mode, CtrlId::ToggleAutoFadeMode);
-        y += 46.0 * s;
-        self.draw_toggle_row(pm, theme, st.lbl_natural_pen, x, y, w, cfg.natural_pen_physics, CtrlId::ToggleNaturalPen);
-        y += 46.0 * s;
-        self.draw_toggle_row(pm, theme, st.lbl_rounded_rect, x, y, w, cfg.shape_rounded_rect, CtrlId::ToggleRounded);
-        y += 46.0 * s;
-        self.draw_toggle_row(
-            pm,
-            theme,
-            st.lbl_text_pill_bold,
-            x,
-            y,
-            w,
-            cfg.text_bold_default && cfg.text_pill_default,
-            CtrlId::ToggleTextBoldPill,
-        );
+        // 6. Compact 2x2 Toggle Grid
+        let tg_gap = 12.0 * s;
+        let tg_w = (w - tg_gap) * 0.5;
+        self.draw_toggle_row(pm, theme, st.lbl_auto_fade_mode, x, y, tg_w, cfg.auto_fade_mode, CtrlId::ToggleAutoFadeMode);
+        self.draw_toggle_row(pm, theme, st.lbl_natural_pen, x + tg_w + tg_gap, y, tg_w, cfg.natural_pen_physics, CtrlId::ToggleNaturalPen);
+        y += 48.0 * s;
+        self.draw_toggle_row(pm, theme, st.lbl_rounded_rect, x, y, tg_w, cfg.shape_rounded_rect, CtrlId::ToggleRounded);
+        self.draw_toggle_row(pm, theme, st.lbl_text_pill_bold, x + tg_w + tg_gap, y, tg_w, cfg.text_bold_default && cfg.text_pill_default, CtrlId::ToggleTextBoldPill);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1142,32 +1181,51 @@ impl SettingsWindow {
     ) {
         let s = self.dpi_scale;
         self.draw_toggle_row(pm, theme, st.lbl_auto_copy, x, y, w, cfg.auto_copy_clipboard, CtrlId::ToggleAutoCopy);
-        y += 54.0 * s;
+        y += 48.0 * s;
+        self.draw_toggle_row(pm, theme, st.lbl_save_png, x, y, w, cfg.screenshot_save_file, CtrlId::ToggleSavePng);
+        y += 48.0 * s;
+        self.draw_toggle_row(pm, theme, st.lbl_shot_include_ink, x, y, w, cfg.screenshot_include_ink, CtrlId::ToggleShotIncludeInk);
+        y += 52.0 * s;
+
+        draw_text_onto_pixmap_styled(pm, st.lbl_shot_delay, x, y, 12.0 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
+        y += 20.0 * s;
+        let dw = (w - 24.0 * s) / 4.0;
+        for (i, &secs) in [0u32, 2, 3, 5].iter().enumerate() {
+            let lbl = if secs == 0 { "0 s (ngay)".to_string() } else { format!("{secs} s") };
+            self.draw_pill_btn(
+                pm,
+                theme,
+                x + i as f32 * (dw + 8.0 * s),
+                y,
+                dw,
+                30.0 * s,
+                &lbl,
+                cfg.screenshot_delay_secs == secs,
+                CtrlId::ShotDelay(secs),
+            );
+        }
+        y += 44.0 * s;
+
+        draw_text_onto_pixmap_styled(pm, st.lbl_shots_dir, x, y, 12.0 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
+        y += 22.0 * s;
+        let browse_w = 78.0 * s;
+        let open_w = 64.0 * s;
+        let path_w = w - browse_w - open_w - 16.0 * s;
+        render_rounded_rect(pm, x, y, path_w, 34.0 * s, 8.0 * s, c_rgb(theme.surface, 220), Some((c_rgba(theme.border), 1.0)));
+        draw_text_onto_pixmap(pm, &cfg.screenshot_dir, x + 10.0 * s, y + 9.0 * s, 11.0 * s, rgba_arr(theme.text, 230), "Segoe UI");
+        self.draw_pill_btn(pm, theme, x + path_w + 8.0 * s, y, browse_w, 34.0 * s, st.btn_browse_folder, false, CtrlId::BrowseShotsFolder);
+        self.draw_pill_btn(pm, theme, x + path_w + browse_w + 16.0 * s, y, open_w, 34.0 * s, st.btn_open_folder, false, CtrlId::OpenShotsFolder);
+        y += 52.0 * s;
+
+        render_rounded_rect(pm, x, y, w, 1.0, 0.0, c_rgba(theme.border), None);
+        y += 18.0 * s;
 
         self.draw_toggle_row(pm, theme, st.lbl_startup, x, y, w, cfg.launch_at_startup, CtrlId::ToggleStartup);
-        y += 66.0 * s;
+        y += 54.0 * s;
 
-        render_rounded_rect(pm, x, y, w, 1.0, 0.0, c_rgba(theme.border), None);
-        y += 22.0 * s;
-
-        draw_text_onto_pixmap_styled(pm, st.lbl_shortcuts, x, y, 12.5 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
-        y += 26.0 * s;
-        self.draw_pill_btn(pm, theme, x, y, 270.0 * s, 36.0 * s, st.btn_create_shortcuts, true, CtrlId::CreateShortcuts);
-        y += 64.0 * s;
-
-        draw_text_onto_pixmap_styled(pm, st.lbl_shots_dir, x, y, 12.5 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
-        y += 24.0 * s;
-        render_rounded_rect(pm, x, y, w - 130.0 * s, 34.0 * s, 8.0 * s, c_rgb(theme.surface, 220), Some((c_rgba(theme.border), 1.0)));
-        draw_text_onto_pixmap(pm, &cfg.screenshot_dir, x + 12.0 * s, y + 9.0 * s, 11.5 * s, rgba_arr(theme.text, 230), "Segoe UI");
-        self.draw_pill_btn(pm, theme, x + w - 120.0 * s, y, 120.0 * s, 34.0 * s, st.btn_open_folder, false, CtrlId::OpenShotsFolder);
-        y += 56.0 * s;
-
-        render_rounded_rect(pm, x, y, w, 1.0, 0.0, c_rgba(theme.border), None);
-        y += 22.0 * s;
-
-        draw_text_onto_pixmap_styled(pm, st.lbl_reset_all, x, y, 12.5 * s, rgba_arr(theme.muted, 255), "Segoe UI", true);
-        y += 24.0 * s;
-        self.draw_pill_btn(pm, theme, x, y, w, 36.0 * s, st.btn_reset_all, false, CtrlId::ResetAllDefaults);
+        let bw = (w - 12.0 * s) * 0.5;
+        self.draw_pill_btn(pm, theme, x, y, bw, 38.0 * s, st.btn_create_shortcuts, true, CtrlId::CreateShortcuts);
+        self.draw_pill_btn(pm, theme, x + bw + 12.0 * s, y, bw, 38.0 * s, st.btn_reset_all, false, CtrlId::ResetAllDefaults);
     }
 
     #[allow(clippy::too_many_arguments)]

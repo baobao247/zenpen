@@ -1,5 +1,7 @@
-use crate::config::FadeStyle;
-use crate::geometry::{arrow_geometry, filter_points};
+use crate::config::{FadeStyle, LaserStyle};
+use crate::geometry::{
+    arrow_geometry, filter_points, sample_smooth_stroke, sample_smooth_timed_points,
+};
 use crate::renderer::text::{
     draw_multiline_text_styled, draw_text_onto_pixmap, draw_text_onto_pixmap_styled,
     measure_text_styled,
@@ -474,7 +476,10 @@ fn render_pen_stroke_tf(
         return;
     }
 
-    let pts = filter_points(points, 1.5);
+    let pts = sample_smooth_stroke(points);
+    if pts.len() < 2 {
+        return;
+    }
     for w in pts.windows(2) {
         let avg_p = ((w[0].pressure + w[1].pressure) * 0.5).clamp(0.3, 1.75);
         let mut pb = PathBuilder::new();
@@ -658,11 +663,12 @@ pub fn render_fading_item(
     now: Instant,
     highlighter_opacity: f32,
 ) {
-    let overall = fi.alpha_at(now);
-    if overall >= 0.995 {
+    let elapsed = now.saturating_duration_since(fi.created_at).as_secs_f32();
+    if elapsed <= fi.hold_secs {
         render_item(dst, &fi.item, highlighter_opacity);
         return;
     }
+    let overall = fi.alpha_at(now);
     if overall <= 0.005 {
         return;
     }
@@ -829,33 +835,7 @@ fn render_fading_freehand_head_to_tail(
     highlighter_opacity: f32,
     now: Instant,
 ) {
-    let raw_pts = filter_points(points, 2.0);
-    // Subdivide long segments (e.g. Shift straight lines or fast mouse flicks) into ~8px sub-segments
-    // so head-to-tail fade always glides smoothly even on 2-point strokes.
-    let mut pts: Vec<StrokePoint> = Vec::with_capacity(raw_pts.len());
-    if let Some(&first) = raw_pts.first() {
-        pts.push(first);
-        for w in raw_pts.windows(2) {
-            let p0 = w[0];
-            let p1 = w[1];
-            let dx = p1.x - p0.x;
-            let dy = p1.y - p0.y;
-            let seg_len = (dx * dx + dy * dy).sqrt();
-            if seg_len > 10.0 {
-                let steps = (seg_len / 8.0).ceil() as usize;
-                for s in 1..=steps {
-                    let t = s as f32 / steps as f32;
-                    pts.push(StrokePoint::new(
-                        p0.x + dx * t,
-                        p0.y + dy * t,
-                        p0.pressure + (p1.pressure - p0.pressure) * t,
-                    ));
-                }
-            } else {
-                pts.push(p1);
-            }
-        }
-    }
+    let pts = sample_smooth_stroke(points);
     let mut cum = Vec::with_capacity(pts.len());
     let mut total_len = 0.0f32;
     if !pts.is_empty() {
@@ -898,8 +878,8 @@ fn render_fading_freehand_head_to_tail(
         let p0 = pts[i];
         let p1 = pts[i + 1];
         let avg_p = ((p0.pressure + p1.pressure) * 0.5).clamp(0.3, 1.75);
-        let taper = if is_highlighter { 1.0 } else { 0.80 + 0.20 * a };
-        let sw = (width * avg_p * taper).max(1.0);
+        // Keep stroke width 100% locked during fade so geometry never pops or shifts when hold ends.
+        let sw = (width * avg_p).max(1.0);
         let pad = sw * 0.5 + 3.0;
 
         let sx0 = (p0.x.min(p1.x) - pad).floor() as i32;
@@ -995,67 +975,222 @@ fn render_fading_freehand_head_to_tail(
     }
 }
 
-/// Real-time comet-tail laser renderer: each segment uses its own point age so the tail fades
-/// smoothly while drawing, tapering both opacity AND width.
+fn laser_style_params(style: LaserStyle) -> (f32, f32, f32, f32) {
+    // Returns (glow_mult, glow_opacity, core_mult, width_taper_base)
+    match style {
+        LaserStyle::NeonGlow => (2.5, 0.36, 0.78, 0.50),
+        LaserStyle::CrispBeam => (1.55, 0.16, 0.86, 0.72),
+        LaserStyle::CometTaper => (2.9, 0.42, 0.88, 0.18),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_mask_onto(dst: &mut Pixmap, mask: &[u8], x0: i32, y0: i32, bw: usize, bh: usize, rgb: [u8; 3], opacity: f32) {
+    let dw = dst.width() as usize;
+    let d_mut = dst.data_mut();
+    let op = opacity.clamp(0.0, 1.0);
+    for ly in 0..bh {
+        let dy = y0 as usize + ly;
+        let m_row = &mask[ly * bw..(ly + 1) * bw];
+        for (lx, &m) in m_row.iter().enumerate() {
+            if m == 0 {
+                continue;
+            }
+            let sa = (m as f32) * op;
+            let sa_norm = sa / 255.0;
+            let sr = rgb[0] as f32 * sa_norm;
+            let sg = rgb[1] as f32 * sa_norm;
+            let sb = rgb[2] as f32 * sa_norm;
+            let inv_a = 1.0 - sa_norm;
+            let di = (dy * dw + (x0 as usize + lx)) * 4;
+
+            d_mut[di] = (sr + d_mut[di] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+            d_mut[di + 1] = (sg + d_mut[di + 1] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+            d_mut[di + 2] = (sb + d_mut[di + 2] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+            d_mut[di + 3] = (sa + d_mut[di + 3] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stamp_segment_into_mask(
+    mask: &mut [u8],
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    bw: usize,
+    p0: StrokePoint,
+    p1: StrokePoint,
+    sw: f32,
+    alpha: f32,
+    paint: &Paint,
+) -> bool {
+    let pad = sw * 0.5 + 3.0;
+    let cx0 = ((p0.x.min(p1.x) - pad).floor() as i32).clamp(x0, x1);
+    let cy0 = ((p0.y.min(p1.y) - pad).floor() as i32).clamp(y0, y1);
+    let cx1 = ((p0.x.max(p1.x) + pad).ceil() as i32).clamp(x0, x1);
+    let cy1 = ((p0.y.max(p1.y) + pad).ceil() as i32).clamp(y0, y1);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return false;
+    }
+    let seg_w = (cx1 - cx0) as u32;
+    let seg_h = (cy1 - cy0) as u32;
+    let Some(mut seg_pm) = Pixmap::new(seg_w, seg_h) else {
+        return false;
+    };
+    let mut pb = PathBuilder::new();
+    pb.move_to(p0.x, p0.y);
+    pb.line_to(p1.x, p1.y);
+    let Some(seg_path) = pb.finish() else {
+        return false;
+    };
+    let stroke = Stroke {
+        width: sw.max(1.0),
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    seg_pm.stroke_path(
+        &seg_path,
+        paint,
+        &stroke,
+        Transform::from_translate(-(cx0 as f32), -(cy0 as f32)),
+        None,
+    );
+    let seg_data = seg_pm.data();
+    let sw_usize = seg_w as usize;
+    let mut hit = false;
+    for ly in 0..seg_h as usize {
+        let my = (cy0 - y0) as usize + ly;
+        let s_row = &seg_data[ly * sw_usize * 4..(ly + 1) * sw_usize * 4];
+        let m_off = my * bw + (cx0 - x0) as usize;
+        for (lx, px) in s_row.as_chunks::<4>().0.iter().enumerate() {
+            let cov = px[3];
+            if cov == 0 {
+                continue;
+            }
+            let eff = ((cov as f32) * alpha).round().clamp(0.0, 255.0) as u8;
+            let cell = &mut mask[m_off + lx];
+            if eff > *cell {
+                *cell = eff;
+                hit = true;
+            }
+        }
+    }
+    hit
+}
+
+/// 100% dot-free seamless comet-tail laser renderer.
+/// Uses quadratic midpoint Bézier smoothing + interpolated per-sample timestamps and
+/// dual max-coverage alpha masks (glow + core) to eliminate all round-cap overlap dots.
 pub fn render_timed_laser(dst: &mut Pixmap, stroke: &FadingStroke, now: Instant) {
     if stroke.points.is_empty() {
         return;
     }
-    if stroke.points.len() == 1 {
-        let a = stroke.point_alpha_at(0, now);
-        if a > 0.01 {
-            render_fading_stroke(dst, stroke, a);
-        }
-        return;
-    }
+    let (glow_mult, glow_op, core_mult, w_base) = laser_style_params(stroke.laser_style);
+    let base_w = (stroke.width * stroke.laser_width_scale.clamp(0.6, 2.2)).max(1.5);
     let core_rgb = [
         stroke.color[0].saturating_add(75),
         stroke.color[1].saturating_add(75),
         stroke.color[2].saturating_add(75),
     ];
-    let mut glow_paint = Paint {
+
+    if stroke.points.len() == 1 {
+        let a = stroke.point_alpha_at(0, now);
+        if a <= 0.01 {
+            return;
+        }
+        let p = stroke.points[0];
+        let w_scale = w_base + (1.0 - w_base) * a;
+        let mut gp = Paint { anti_alias: true, ..Paint::default() };
+        gp.set_color_rgba8(
+            stroke.color[0],
+            stroke.color[1],
+            stroke.color[2],
+            ((a * glow_op) * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
+        let mut pb = PathBuilder::new();
+        pb.push_circle(p.x, p.y, (base_w * glow_mult * w_scale * 0.5).max(1.5));
+        if let Some(circle) = pb.finish() {
+            dst.fill_path(&circle, &gp, FillRule::Winding, Transform::identity(), None);
+        }
+        let mut cp = Paint { anti_alias: true, ..Paint::default() };
+        cp.set_color_rgba8(
+            core_rgb[0],
+            core_rgb[1],
+            core_rgb[2],
+            (a * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
+        let mut pb2 = PathBuilder::new();
+        pb2.push_circle(p.x, p.y, (base_w * core_mult * w_scale * 0.5).max(1.0));
+        if let Some(circle) = pb2.finish() {
+            dst.fill_path(&circle, &cp, FillRule::Winding, Transform::identity(), None);
+        }
+        return;
+    }
+
+    let samples = sample_smooth_timed_points(&stroke.points, &stroke.point_times);
+    if samples.len() < 2 {
+        return;
+    }
+
+    let pad = base_w * glow_mult + 10.0;
+    let mut bb = BoundingBox::empty();
+    let sample_alphas: Vec<f32> = samples
+        .iter()
+        .map(|(p, t)| {
+            let elapsed = now.saturating_duration_since(*t).as_secs_f32();
+            if elapsed >= stroke.duration_secs {
+                0.0
+            } else {
+                bb.min_x = bb.min_x.min(p.x);
+                bb.min_y = bb.min_y.min(p.y);
+                bb.max_x = bb.max_x.max(p.x);
+                bb.max_y = bb.max_y.max(p.y);
+                let u = (1.0 - elapsed / stroke.duration_secs).clamp(0.0, 1.0);
+                u.powf(1.45)
+            }
+        })
+        .collect();
+
+    if !bb.is_valid() {
+        return;
+    }
+    let Some((x0, y0, x1, y1)) = bb.inflated(pad).to_clamped_i32(dst.width(), dst.height()) else {
+        return;
+    };
+    let bw = (x1 - x0) as usize;
+    let bh = (y1 - y0) as usize;
+    let mut glow_mask = vec![0u8; bw * bh];
+    let mut core_mask = vec![0u8; bw * bh];
+
+    let mut white_paint = Paint {
         anti_alias: true,
         ..Paint::default()
     };
-    let mut core_paint = Paint {
-        anti_alias: true,
-        ..Paint::default()
-    };
-    for i in 0..stroke.points.len() - 1 {
-        let a = stroke.point_alpha_at(i + 1, now);
+    white_paint.set_color_rgba8(255, 255, 255, 255);
+
+    let mut any_visible = false;
+    for i in 0..samples.len() - 1 {
+        let a = (sample_alphas[i] + sample_alphas[i + 1]) * 0.5;
         if a <= 0.01 {
             continue;
         }
-        let p0 = stroke.points[i];
-        let p1 = stroke.points[i + 1];
-        let mut pb = PathBuilder::new();
-        pb.move_to(p0.x, p0.y);
-        pb.line_to(p1.x, p1.y);
-        let Some(seg) = pb.finish() else {
-            continue;
-        };
-        let w_scale = 0.45 + 0.55 * a;
-        let outer_a = ((a * 0.34) * 255.0).round().clamp(0.0, 255.0) as u8;
-        let core_a = (a * 255.0).round().clamp(0.0, 255.0) as u8;
-
-        glow_paint.set_color_rgba8(stroke.color[0], stroke.color[1], stroke.color[2], outer_a);
-        let glow_st = Stroke {
-            width: (stroke.width * 2.4 * w_scale).max(2.0),
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        dst.stroke_path(&seg, &glow_paint, &glow_st, Transform::identity(), None);
-
-        core_paint.set_color_rgba8(core_rgb[0], core_rgb[1], core_rgb[2], core_a);
-        let core_st = Stroke {
-            width: (stroke.width * 0.72 * w_scale).max(1.2),
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        dst.stroke_path(&seg, &core_paint, &core_st, Transform::identity(), None);
+        let p0 = samples[i].0;
+        let p1 = samples[i + 1].0;
+        let w_scale = w_base + (1.0 - w_base) * a;
+        let gw = (base_w * glow_mult * w_scale).max(2.0);
+        let cw = (base_w * core_mult * w_scale).max(1.2);
+        any_visible |= stamp_segment_into_mask(&mut glow_mask, x0, y0, x1, y1, bw, p0, p1, gw, a, &white_paint);
+        any_visible |= stamp_segment_into_mask(&mut core_mask, x0, y0, x1, y1, bw, p0, p1, cw, a, &white_paint);
     }
+
+    if !any_visible {
+        return;
+    }
+    composite_mask_onto(dst, &glow_mask, x0, y0, bw, bh, stroke.color, glow_op);
+    composite_mask_onto(dst, &core_mask, x0, y0, bw, bh, core_rgb, 1.0);
 }
 
 pub fn render_fading_stroke(dst: &mut Pixmap, stroke: &FadingStroke, alpha: f32) {
@@ -1305,24 +1440,73 @@ pub fn render_step_badge(
 }
 
 fn render_brush_ring(dst: &mut Pixmap, ring: &BrushRing, dpi_scale: f32) {
-    let r = (ring.diameter * 0.5).max(3.0);
+    let s = dpi_scale.max(1.0);
+    let r = (ring.diameter * 0.5).max(3.5);
     let mut pb = PathBuilder::new();
     pb.push_circle(ring.x, ring.y, r);
     if let Some(p) = pb.finish() {
         let mut fill = Paint::default();
-        fill.set_color_rgba8(ring.color[0], ring.color[1], ring.color[2], 70);
+        fill.set_color_rgba8(ring.color[0], ring.color[1], ring.color[2], 62);
         fill.anti_alias = true;
         dst.fill_path(&p, &fill, FillRule::Winding, Transform::identity(), None);
 
-        let mut border = Paint::default();
-        border.set_color_rgba8(255, 255, 255, 235);
-        border.anti_alias = true;
-        let st = Stroke {
-            width: 1.5 * dpi_scale.max(1.0),
-            ..Stroke::default()
-        };
-        dst.stroke_path(&p, &border, &st, Transform::identity(), None);
+        let mut dark = Paint::default();
+        dark.set_color_rgba8(15, 23, 42, 185);
+        dark.anti_alias = true;
+        dst.stroke_path(
+            &p,
+            &dark,
+            &Stroke {
+                width: 3.0 * s,
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+
+        let mut inner = Paint::default();
+        inner.set_color_rgba8(255, 255, 255, 240);
+        inner.anti_alias = true;
+        dst.stroke_path(
+            &p,
+            &inner,
+            &Stroke {
+                width: 1.4 * s,
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
     }
+
+    // Compact live pixel-size badge offset cleanly beside the ring.
+    let lbl = format!("{:.0} px", ring.diameter.max(1.0));
+    let fs = 10.5 * s;
+    let (tw, th) = measure_text_styled(&lbl, fs, "Segoe UI", true);
+    let pw = tw + 10.0 * s;
+    let ph = th + 4.0 * s;
+    let px = (ring.x + r + 8.0 * s).min(dst.width() as f32 - pw - 4.0);
+    let py = (ring.y - ph * 0.5).clamp(4.0, dst.height() as f32 - ph - 4.0);
+    render_rounded_rect(
+        dst,
+        px,
+        py,
+        pw,
+        ph,
+        ph * 0.5,
+        Color::from_rgba8(15, 23, 42, 224),
+        Some((Color::from_rgba8(255, 255, 255, 95), 0.9 * s)),
+    );
+    draw_text_onto_pixmap_styled(
+        dst,
+        &lbl,
+        px + 5.0 * s,
+        py + 2.0 * s,
+        fs,
+        [248, 250, 252, 255],
+        "Segoe UI",
+        true,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

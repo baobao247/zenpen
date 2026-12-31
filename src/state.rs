@@ -1,4 +1,4 @@
-use crate::config::FadeStyle;
+use crate::config::{FadeStyle, LaserStyle};
 use crate::geometry::{item_hit_test, shape_exact_bounds};
 use std::time::Instant;
 
@@ -380,6 +380,8 @@ pub struct FadingStroke {
     pub width: f32,
     pub created_at: Instant,
     pub duration_secs: f32,
+    pub laser_style: LaserStyle,
+    pub laser_width_scale: f32,
     pub bounds: BoundingBox,
 }
 
@@ -408,8 +410,30 @@ impl FadingStroke {
         width: f32,
         duration_secs: f32,
     ) -> Self {
+        Self::from_timed_points_styled(
+            points,
+            point_times,
+            color,
+            width,
+            duration_secs,
+            LaserStyle::NeonGlow,
+            1.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_timed_points_styled(
+        points: Vec<StrokePoint>,
+        point_times: Vec<Instant>,
+        color: [u8; 3],
+        width: f32,
+        duration_secs: f32,
+        laser_style: LaserStyle,
+        laser_width_scale: f32,
+    ) -> Self {
         let created_at = point_times.last().copied().unwrap_or_else(Instant::now);
-        let pad = width * 2.8 + 12.0;
+        let ws = laser_width_scale.clamp(0.6, 2.2);
+        let pad = width * ws * 3.0 + 16.0;
         let bounds = BoundingBox::from_points(&points, pad);
         Self {
             points,
@@ -418,6 +442,8 @@ impl FadingStroke {
             width,
             created_at,
             duration_secs: duration_secs.max(0.5),
+            laser_style,
+            laser_width_scale: ws,
             bounds,
         }
     }
@@ -478,7 +504,8 @@ impl FadingItem {
         }
     }
 
-    /// Stays at full `1.0` during `hold_secs`, then smoothly decays to `0.0` over `fade_secs`.
+    /// Stays at full `1.0` during `hold_secs`, then smoothly decays to `0.0` over `fade_secs`
+    /// using C2-continuous quintic smootherstep (zero abrupt pop at start/end).
     pub fn alpha_at(&self, now: Instant) -> f32 {
         let elapsed = now.saturating_duration_since(self.created_at).as_secs_f32();
         if elapsed <= self.hold_secs {
@@ -486,13 +513,15 @@ impl FadingItem {
         } else if elapsed >= self.hold_secs + self.fade_secs {
             0.0
         } else {
-            let t = 1.0 - ((elapsed - self.hold_secs) / self.fade_secs);
-            t.powf(1.4).clamp(0.0, 1.0)
+            let p = (1.0 - ((elapsed - self.hold_secs) / self.fade_secs)).clamp(0.0, 1.0);
+            let sm = p * p * p * (p * (p * 6.0 - 15.0) + 10.0);
+            sm.clamp(0.0, 1.0)
         }
     }
 
     /// Returns progressive opacity for normalized position `u ∈ [0.0, 1.0]` along the item.
-    /// In `HeadToTail` mode, head (`u = 0.0`) smoothly dissolves before tail (`u = 1.0`).
+    /// In `HeadToTail` mode, head (`u = 0.0`) smoothly dissolves before tail (`u = 1.0`)
+    /// with a wide soft feather front (`TRAIL_W = 0.52`) and C2 quintic smootherstep.
     pub fn segment_alpha_at(&self, u: f32, now: Instant) -> f32 {
         if self.fade_style == FadeStyle::Uniform {
             return self.alpha_at(now);
@@ -505,7 +534,7 @@ impl FadingItem {
             return 0.0;
         }
         let t = ((elapsed - self.hold_secs) / self.fade_secs).clamp(0.0, 1.0);
-        const TRAIL_W: f32 = 0.34;
+        const TRAIL_W: f32 = 0.52;
         let u = u.clamp(0.0, 1.0);
         let t_start = u * (1.0 - TRAIL_W);
         let t_end = t_start + TRAIL_W;
@@ -514,8 +543,9 @@ impl FadingItem {
         } else if t >= t_end {
             0.0
         } else {
-            let p = 1.0 - (t - t_start) / TRAIL_W;
-            (p * p * (3.0 - 2.0 * p)).clamp(0.0, 1.0)
+            let p = (1.0 - (t - t_start) / TRAIL_W).clamp(0.0, 1.0);
+            let sm = p * p * p * (p * (p * 6.0 - 15.0) + 10.0);
+            sm.powf(1.12).clamp(0.0, 1.0)
         }
     }
 }

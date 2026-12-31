@@ -1,4 +1,5 @@
 use crate::state::{BoundingBox, DrawableItem, ShapeKind, StrokePoint};
+use std::time::{Duration, Instant};
 
 /// Filters jittery duplicate points and retains smooth path points.
 pub fn filter_points(points: &[StrokePoint], min_dist: f32) -> Vec<StrokePoint> {
@@ -18,6 +19,194 @@ pub fn filter_points(points: &[StrokePoint], min_dist: f32) -> Vec<StrokePoint> 
     }
     out.push(points[points.len() - 1]);
     out
+}
+
+/// Evaluates the exact quadratic midpoint Bézier curve used by `build_smooth_path`
+/// and samples evenly spaced `StrokePoint`s (~4.5px apart) with smoothly interpolated pressure.
+/// Guarantees identical geometry between drawn strokes and progressive head-to-tail fading!
+pub fn sample_smooth_stroke(points: &[StrokePoint]) -> Vec<StrokePoint> {
+    let filtered = filter_points(points, 1.5);
+    match filtered.len() {
+        0 => Vec::new(),
+        1 => vec![filtered[0]],
+        2 => {
+            let p0 = filtered[0];
+            let p1 = filtered[1];
+            let dx = p1.x - p0.x;
+            let dy = p1.y - p0.y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len <= 5.5 {
+                return vec![p0, p1];
+            }
+            let steps = (len / 5.0).ceil().clamp(2.0, 256.0) as usize;
+            let mut out = Vec::with_capacity(steps + 1);
+            for s in 0..=steps {
+                let t = s as f32 / steps as f32;
+                out.push(StrokePoint::new(
+                    p0.x + dx * t,
+                    p0.y + dy * t,
+                    p0.pressure + (p1.pressure - p0.pressure) * t,
+                ));
+            }
+            out
+        }
+        _ => {
+            let mut out = Vec::with_capacity(filtered.len() * 4);
+            let mut prev = filtered[0];
+            out.push(prev);
+            for i in 1..filtered.len() - 1 {
+                let ctrl = filtered[i];
+                let next_src = filtered[i + 1];
+                let next = StrokePoint::new(
+                    (ctrl.x + next_src.x) * 0.5,
+                    (ctrl.y + next_src.y) * 0.5,
+                    (ctrl.pressure + next_src.pressure) * 0.5,
+                );
+                let l1 = ((ctrl.x - prev.x).powi(2) + (ctrl.y - prev.y).powi(2)).sqrt();
+                let l2 = ((next.x - ctrl.x).powi(2) + (next.y - ctrl.y).powi(2)).sqrt();
+                let steps = ((l1 + l2) / 4.5).ceil().clamp(2.0, 16.0) as usize;
+                for s in 1..=steps {
+                    let t = s as f32 / steps as f32;
+                    let inv = 1.0 - t;
+                    let x = inv * inv * prev.x + 2.0 * inv * t * ctrl.x + t * t * next.x;
+                    let y = inv * inv * prev.y + 2.0 * inv * t * ctrl.y + t * t * next.y;
+                    let p = inv * inv * prev.pressure + 2.0 * inv * t * ctrl.pressure + t * t * next.pressure;
+                    out.push(StrokePoint::new(x, y, p));
+                }
+                prev = next;
+            }
+            let last = filtered[filtered.len() - 1];
+            let rem_len = ((last.x - prev.x).powi(2) + (last.y - prev.y).powi(2)).sqrt();
+            if rem_len > 5.5 {
+                let steps = (rem_len / 5.0).ceil().clamp(2.0, 64.0) as usize;
+                for s in 1..=steps {
+                    let t = s as f32 / steps as f32;
+                    out.push(StrokePoint::new(
+                        prev.x + (last.x - prev.x) * t,
+                        prev.y + (last.y - prev.y) * t,
+                        prev.pressure + (last.pressure - prev.pressure) * t,
+                    ));
+                }
+            } else {
+                out.push(last);
+            }
+            out
+        }
+    }
+}
+
+fn lerp_instant(a: Instant, b: Instant, t: f32) -> Instant {
+    let tc = t.clamp(0.0, 1.0);
+    if b >= a {
+        let dur = b.duration_since(a).as_secs_f64() * tc as f64;
+        a + Duration::from_secs_f64(dur)
+    } else {
+        let dur = a.duration_since(b).as_secs_f64() * tc as f64;
+        a.checked_sub(Duration::from_secs_f64(dur)).unwrap_or(b)
+    }
+}
+
+/// Same quadratic midpoint Bézier smoothing as `sample_smooth_stroke`, while interpolating
+/// per-sample timestamps so laser trails remain silky smooth with continuous comet aging.
+pub fn sample_smooth_timed_points(
+    points: &[StrokePoint],
+    times: &[Instant],
+) -> Vec<(StrokePoint, Instant)> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let fallback = times.last().copied().unwrap_or_else(Instant::now);
+    let get_t = |i: usize| times.get(i).copied().unwrap_or(fallback);
+
+    // Filter jitter while preserving paired timestamps.
+    let mut filtered: Vec<(StrokePoint, Instant)> = Vec::with_capacity(points.len());
+    filtered.push((points[0], get_t(0)));
+    if points.len() > 2 {
+        let min_sq = 1.5f32 * 1.5f32;
+        for (i, &p) in points.iter().enumerate().take(points.len() - 1).skip(1) {
+            let last = filtered[filtered.len() - 1].0;
+            let dx = p.x - last.x;
+            let dy = p.y - last.y;
+            if dx * dx + dy * dy >= min_sq {
+                filtered.push((p, get_t(i)));
+            }
+        }
+    }
+    if points.len() >= 2 {
+        let li = points.len() - 1;
+        filtered.push((points[li], get_t(li)));
+    }
+
+    match filtered.len() {
+        0 => Vec::new(),
+        1 => filtered,
+        2 => {
+            let (p0, t0) = filtered[0];
+            let (p1, t1) = filtered[1];
+            let dx = p1.x - p0.x;
+            let dy = p1.y - p0.y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len <= 5.5 {
+                return filtered;
+            }
+            let steps = (len / 5.0).ceil().clamp(2.0, 256.0) as usize;
+            let mut out = Vec::with_capacity(steps + 1);
+            for s in 0..=steps {
+                let u = s as f32 / steps as f32;
+                out.push((
+                    StrokePoint::new(p0.x + dx * u, p0.y + dy * u, 1.0),
+                    lerp_instant(t0, t1, u),
+                ));
+            }
+            out
+        }
+        _ => {
+            let mut out = Vec::with_capacity(filtered.len() * 4);
+            let (mut prev, mut prev_t) = filtered[0];
+            out.push((prev, prev_t));
+            for i in 1..filtered.len() - 1 {
+                let (ctrl, ctrl_t) = filtered[i];
+                let (next_src, next_src_t) = filtered[i + 1];
+                let next = StrokePoint::new(
+                    (ctrl.x + next_src.x) * 0.5,
+                    (ctrl.y + next_src.y) * 0.5,
+                    1.0,
+                );
+                let next_t = lerp_instant(ctrl_t, next_src_t, 0.5);
+                let l1 = ((ctrl.x - prev.x).powi(2) + (ctrl.y - prev.y).powi(2)).sqrt();
+                let l2 = ((next.x - ctrl.x).powi(2) + (next.y - ctrl.y).powi(2)).sqrt();
+                let steps = ((l1 + l2) / 4.5).ceil().clamp(2.0, 16.0) as usize;
+                for s in 1..=steps {
+                    let u = s as f32 / steps as f32;
+                    let inv = 1.0 - u;
+                    let x = inv * inv * prev.x + 2.0 * inv * u * ctrl.x + u * u * next.x;
+                    let y = inv * inv * prev.y + 2.0 * inv * u * ctrl.y + u * u * next.y;
+                    out.push((StrokePoint::new(x, y, 1.0), lerp_instant(prev_t, next_t, u)));
+                }
+                prev = next;
+                prev_t = next_t;
+            }
+            let (last, last_t) = filtered[filtered.len() - 1];
+            let rem_len = ((last.x - prev.x).powi(2) + (last.y - prev.y).powi(2)).sqrt();
+            if rem_len > 5.5 {
+                let steps = (rem_len / 5.0).ceil().clamp(2.0, 64.0) as usize;
+                for s in 1..=steps {
+                    let u = s as f32 / steps as f32;
+                    out.push((
+                        StrokePoint::new(
+                            prev.x + (last.x - prev.x) * u,
+                            prev.y + (last.y - prev.y) * u,
+                            1.0,
+                        ),
+                        lerp_instant(prev_t, last_t, u),
+                    ));
+                }
+            } else {
+                out.push((last, last_t));
+            }
+            out
+        }
+    }
 }
 
 /// Generates smooth polyline points via quadratic midpoint subdivision.

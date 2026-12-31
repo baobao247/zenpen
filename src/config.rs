@@ -160,6 +160,14 @@ pub enum FadeStyle {
     Uniform,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LaserStyle {
+    #[default]
+    NeonGlow,
+    CrispBeam,
+    CometTaper,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeySpec {
     pub modifiers: u32,
@@ -432,6 +440,8 @@ pub struct AppConfig {
     pub magnifier_zoom: f32,
     pub countdown_minutes: u32,
     pub fading_duration_secs: f32,
+    pub laser_style: LaserStyle,
+    pub laser_width_scale: f32,
     pub highlighter_opacity: f32,
     pub spotlight_radius: f32,
     pub spotlight_color: [u8; 4],
@@ -439,12 +449,16 @@ pub struct AppConfig {
     pub auto_fade_mode: bool,
     pub fade_style: FadeStyle,
     pub auto_fade_hold_secs: f32,
+    pub auto_fade_duration_secs: f32,
     pub natural_pen_physics: bool,
     pub text_bold_default: bool,
     pub text_pill_default: bool,
     pub launch_at_startup: bool,
     pub screenshot_dir: String,
     pub auto_copy_clipboard: bool,
+    pub screenshot_save_file: bool,
+    pub screenshot_include_ink: bool,
+    pub screenshot_delay_secs: u32,
     pub hotkeys: HotkeyMap,
 }
 
@@ -464,6 +478,8 @@ impl Default for AppConfig {
             magnifier_zoom: 2.2,
             countdown_minutes: 5,
             fading_duration_secs: 2.0,
+            laser_style: LaserStyle::NeonGlow,
+            laser_width_scale: 1.0,
             highlighter_opacity: 0.32,
             spotlight_radius: 34.0,
             spotlight_color: [250, 204, 21, 112],
@@ -471,12 +487,16 @@ impl Default for AppConfig {
             auto_fade_mode: false,
             fade_style: FadeStyle::HeadToTail,
             auto_fade_hold_secs: 1.4,
+            auto_fade_duration_secs: 1.8,
             natural_pen_physics: true,
             text_bold_default: true,
             text_pill_default: true,
             launch_at_startup: false,
             screenshot_dir: default_screenshot_dir().to_string_lossy().into_owned(),
             auto_copy_clipboard: true,
+            screenshot_save_file: true,
+            screenshot_include_ink: true,
+            screenshot_delay_secs: 0,
             hotkeys: HotkeyMap::default(),
         }
     }
@@ -488,6 +508,11 @@ impl AppConfig {
             self.fading_duration_secs = 2.0;
         }
         self.fading_duration_secs = self.fading_duration_secs.clamp(0.8, 10.0);
+
+        if !self.laser_width_scale.is_finite() {
+            self.laser_width_scale = 1.0;
+        }
+        self.laser_width_scale = self.laser_width_scale.clamp(0.6, 2.2);
 
         if !self.highlighter_opacity.is_finite() {
             self.highlighter_opacity = 0.32;
@@ -519,6 +544,16 @@ impl AppConfig {
             self.auto_fade_hold_secs = 1.4;
         }
         self.auto_fade_hold_secs = self.auto_fade_hold_secs.clamp(0.4, 8.0);
+
+        if !self.auto_fade_duration_secs.is_finite() {
+            self.auto_fade_duration_secs = 1.8;
+        }
+        self.auto_fade_duration_secs = self.auto_fade_duration_secs.clamp(0.6, 4.0);
+
+        self.screenshot_delay_secs = match self.screenshot_delay_secs {
+            2 | 3 | 5 => self.screenshot_delay_secs,
+            _ => 0,
+        };
 
         if self.screenshot_dir.trim().is_empty() {
             self.screenshot_dir = default_screenshot_dir().to_string_lossy().into_owned();
@@ -624,6 +659,8 @@ pub struct Strings {
     pub tray_exit: &'static str,
     pub toast_saved_copied: &'static str,
     pub toast_saved_only: &'static str,
+    pub toast_copied_only: &'static str,
+    pub toast_delay_fmt: &'static str,
     pub toast_cleared: &'static str,
     pub toast_ghost_on: &'static str,
     pub toast_ink_hidden: &'static str,
@@ -672,10 +709,16 @@ pub struct Strings {
     pub lbl_spot_radius: &'static str,
     pub lbl_spot_color: &'static str,
     pub lbl_fading_sec: &'static str,
+    pub lbl_laser_style: &'static str,
+    pub laser_neon: &'static str,
+    pub laser_crisp: &'static str,
+    pub laser_comet: &'static str,
+    pub lbl_laser_width: &'static str,
     pub lbl_hl_opacity: &'static str,
     pub lbl_rounded_rect: &'static str,
     pub lbl_auto_fade_mode: &'static str,
     pub lbl_auto_fade_hold: &'static str,
+    pub lbl_auto_fade_dur: &'static str,
     pub lbl_fade_style: &'static str,
     pub fade_head_to_tail: &'static str,
     pub fade_uniform: &'static str,
@@ -686,10 +729,14 @@ pub struct Strings {
     pub lbl_reset_hotkeys: &'static str,
     pub lbl_conflict: &'static str,
     pub lbl_auto_copy: &'static str,
+    pub lbl_save_png: &'static str,
+    pub lbl_shot_include_ink: &'static str,
+    pub lbl_shot_delay: &'static str,
     pub lbl_startup: &'static str,
     pub lbl_shortcuts: &'static str,
     pub btn_create_shortcuts: &'static str,
     pub lbl_shots_dir: &'static str,
+    pub btn_browse_folder: &'static str,
     pub btn_open_folder: &'static str,
     pub lbl_reset_all: &'static str,
     pub btn_reset_all: &'static str,
@@ -729,10 +776,10 @@ impl Strings {
                 emergency_quit: "Thoát khẩn cấp",
                 flip_orient: "Xoay dọc / ngang",
                 collapse: "Thu gọn",
-                expand: "Mở thanh công cụ",
+                expand: "Mở thanh • Kéo để di chuyển",
                 settings: "Cài đặt",
                 drag_hint: "Kéo để di chuyển",
-                tray_tooltip: "ZenPen betatest003 — Vẽ màn hình tối giản",
+                tray_tooltip: "ZenPen betatest004 — Vẽ màn hình tối giản",
                 tray_show_toolbar: "Hiện thanh công cụ",
                 tray_hide_toolbar: "Ẩn thanh (Ghost Mode)",
                 tray_cursor_mode: "Về chế độ Con trỏ (Esc)",
@@ -746,6 +793,8 @@ impl Strings {
                 tray_exit: "Thoát ZenPen",
                 toast_saved_copied: "Đã lưu PNG & sao chép ảnh!",
                 toast_saved_only: "Đã lưu ảnh chụp màn hình!",
+                toast_copied_only: "Đã sao chép ảnh vào Clipboard!",
+                toast_delay_fmt: "Chụp màn hình sau",
                 toast_cleared: "Đã xóa màn hình (Ctrl+Z khôi phục)",
                 toast_ghost_on: "Ghost Mode: đã ẩn thanh công cụ",
                 toast_ink_hidden: "Đã ẩn mực tạm thời",
@@ -759,7 +808,7 @@ impl Strings {
                 toast_fade_on: "Chế độ tự phai dần: BẬT (Ctrl+Shift+F)",
                 toast_fade_off: "Chế độ tự phai dần: TẮT",
                 toast_mode_fade: "Tự phai",
-                toast_welcome: "ZenPen betatest003 sẵn sàng! Ctrl+1 vẽ • Ctrl+Shift+F phai đầu→cuối • Ctrl+5 gõ chữ",
+                toast_welcome: "ZenPen betatest004 sẵn sàng! Ctrl+1 vẽ • Ctrl+Shift+F phai mượt • Ctrl+6 laser",
                 toast_timer_up: "Hết giờ thuyết trình!",
                 toast_page_fmt: "Trang",
                 toast_shortcuts_ok: "Đã tạo shortcut Desktop & Start Menu!",
@@ -794,30 +843,40 @@ impl Strings {
                 lbl_spot_radius: "Bán kính vòng sáng",
                 lbl_spot_color: "Màu vòng sáng",
                 lbl_fading_sec: "Thời gian laser tự mờ",
+                lbl_laser_style: "Kiểu tia Laser",
+                laser_neon: "Neon Glow",
+                laser_crisp: "Tia gọn",
+                laser_comet: "Sao chổi",
+                lbl_laser_width: "Độ dày tia Laser",
                 lbl_hl_opacity: "Độ đậm dạ quang",
                 lbl_rounded_rect: "Bo góc mềm cho hình chữ nhật",
-                lbl_auto_fade_mode: "Chế độ tự phai cho mọi công cụ",
+                lbl_auto_fade_mode: "Tự phai mọi công cụ",
                 lbl_auto_fade_hold: "Giữ nét trước khi phai",
+                lbl_auto_fade_dur: "Thời gian tan mờ",
                 lbl_fade_style: "Kiểu tự phai dần",
                 fade_head_to_tail: "Đầu → cuối",
                 fade_uniform: "Phai đều",
-                lbl_natural_pen: "Nét mượt theo tốc độ chuột",
-                lbl_text_pill_bold: "Chữ đậm & nền thẻ mặc định (dễ đọc)",
+                lbl_natural_pen: "Nét theo tốc độ chuột",
+                lbl_text_pill_bold: "Chữ đậm & thẻ Pill",
                 lbl_hotkeys_hint: "Nhấp phím tắt để đổi • Esc hủy ghi",
                 lbl_press_key: "Nhấn phím...",
                 lbl_reset_hotkeys: "Khôi phục mặc định",
                 lbl_conflict: "trùng",
                 lbl_auto_copy: "Tự sao chép ảnh chụp vào Clipboard",
+                lbl_save_png: "Tự lưu ảnh PNG vào thư mục",
+                lbl_shot_include_ink: "Bao gồm nét vẽ ZenPen khi chụp",
+                lbl_shot_delay: "Độ trễ trước khi chụp",
                 lbl_startup: "Khởi động cùng Windows",
                 lbl_shortcuts: "Lối tắt truy cập nhanh",
                 btn_create_shortcuts: "Tạo shortcut Desktop & Start Menu",
                 lbl_shots_dir: "Thư mục lưu ảnh chụp",
-                btn_open_folder: "Mở thư mục",
+                btn_browse_folder: "Chọn...",
+                btn_open_folder: "Mở",
                 lbl_reset_all: "Khôi phục cài đặt gốc",
-                btn_reset_all: "Đặt lại toàn bộ về mặc định tối ưu",
+                btn_reset_all: "Đặt lại mặc định tối ưu",
                 toast_reset_all: "Đã đặt lại toàn bộ cài đặt về mặc định tối ưu!",
                 quick_colors_hint: "Mẹo: Alt+1..6 đổi nhanh 6 màu đầu",
-                snip_hint: "Kéo chọn vùng • Enter toàn màn hình • Esc hủy",
+                snip_hint: "Kéo chọn vùng (Shift vuông) • Enter toàn màn • C chỉ copy • Esc hủy",
             },
             Language::En => Self {
                 app_title: "ZenPen",
@@ -847,10 +906,10 @@ impl Strings {
                 emergency_quit: "Emergency Quit",
                 flip_orient: "Flip Vertical / Horizontal",
                 collapse: "Collapse",
-                expand: "Expand Toolbar",
+                expand: "Expand • Drag to move",
                 settings: "Settings",
                 drag_hint: "Drag to move",
-                tray_tooltip: "ZenPen betatest003 — Minimal Screen Annotation",
+                tray_tooltip: "ZenPen betatest004 — Minimal Screen Annotation",
                 tray_show_toolbar: "Show Toolbar",
                 tray_hide_toolbar: "Hide Toolbar (Ghost Mode)",
                 tray_cursor_mode: "Cursor Mode (Esc)",
@@ -864,6 +923,8 @@ impl Strings {
                 tray_exit: "Exit ZenPen",
                 toast_saved_copied: "Saved PNG & copied to clipboard!",
                 toast_saved_only: "Screenshot saved!",
+                toast_copied_only: "Copied screenshot to Clipboard!",
+                toast_delay_fmt: "Capturing in",
                 toast_cleared: "Cleared (Ctrl+Z to undo)",
                 toast_ghost_on: "Ghost Mode: toolbar hidden",
                 toast_ink_hidden: "Ink hidden",
@@ -877,7 +938,7 @@ impl Strings {
                 toast_fade_on: "Auto-Fade Mode: ON (Ctrl+Shift+F)",
                 toast_fade_off: "Auto-Fade Mode: OFF",
                 toast_mode_fade: "Auto-Fade",
-                toast_welcome: "ZenPen betatest003 ready! Ctrl+1 draw • Ctrl+Shift+F head→tail fade • Ctrl+5 text",
+                toast_welcome: "ZenPen betatest004 ready! Ctrl+1 draw • Ctrl+Shift+F smooth fade • Ctrl+6 laser",
                 toast_timer_up: "Time's up!",
                 toast_page_fmt: "Page",
                 toast_shortcuts_ok: "Created Desktop & Start Menu shortcuts!",
@@ -912,30 +973,40 @@ impl Strings {
                 lbl_spot_radius: "Spotlight Radius",
                 lbl_spot_color: "Spotlight Color",
                 lbl_fading_sec: "Laser Fade Duration",
+                lbl_laser_style: "Laser Style",
+                laser_neon: "Neon Glow",
+                laser_crisp: "Crisp Beam",
+                laser_comet: "Comet Tail",
+                lbl_laser_width: "Laser Thickness",
                 lbl_hl_opacity: "Highlighter Opacity",
                 lbl_rounded_rect: "Rounded corners on rectangles",
-                lbl_auto_fade_mode: "Auto-fade ink for all tools",
-                lbl_auto_fade_hold: "Hold duration before fade",
+                lbl_auto_fade_mode: "Auto-fade all tools",
+                lbl_auto_fade_hold: "Hold before fade",
+                lbl_auto_fade_dur: "Fade-Out Duration",
                 lbl_fade_style: "Auto-Fade Style",
                 fade_head_to_tail: "Head → Tail",
                 fade_uniform: "Uniform",
-                lbl_natural_pen: "Velocity-sensitive natural ink",
-                lbl_text_pill_bold: "Bold & pill badge text by default",
+                lbl_natural_pen: "Velocity pen physics",
+                lbl_text_pill_bold: "Bold & pill text",
                 lbl_hotkeys_hint: "Click a shortcut to rebind • Esc cancels",
                 lbl_press_key: "Press keys...",
                 lbl_reset_hotkeys: "Reset Defaults",
                 lbl_conflict: "conflict",
                 lbl_auto_copy: "Auto-copy screenshot to Clipboard",
+                lbl_save_png: "Auto-save PNG file to folder",
+                lbl_shot_include_ink: "Include ZenPen ink in screenshot",
+                lbl_shot_delay: "Capture Delay",
                 lbl_startup: "Launch ZenPen at Windows startup",
                 lbl_shortcuts: "Quick Access Shortcuts",
                 btn_create_shortcuts: "Create Desktop & Start Menu Shortcuts",
                 lbl_shots_dir: "Screenshot Directory",
-                btn_open_folder: "Open Folder",
+                btn_browse_folder: "Browse...",
+                btn_open_folder: "Open",
                 lbl_reset_all: "Restore Default Setup",
-                btn_reset_all: "Reset All Settings to Optimal Defaults",
+                btn_reset_all: "Reset Optimal Defaults",
                 toast_reset_all: "Restored all settings to optimal defaults!",
                 quick_colors_hint: "Tip: Alt+1..6 switches top 6 colors",
-                snip_hint: "Drag region • Enter full screen • Esc cancel",
+                snip_hint: "Drag region (Shift square) • Enter full • C copy-only • Esc cancel",
             },
         }
     }

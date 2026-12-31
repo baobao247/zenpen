@@ -1,5 +1,5 @@
 ================================================================
-   ZenPen (betatest003) — HƯỚNG DẪN NHANH / QUICK START GUIDE
+   ZenPen (betatest004) — HƯỚNG DẪN NHANH / QUICK START GUIDE
    Windows 10/11 (x64) • 100% Rust Native • Miễn phí • Nhẹ mượt
 ================================================================
 
@@ -35,7 +35,9 @@ PHÍM TẮT CHÍNH / DEFAULT HOTKEYS:
   Ctrl+Z / Ctrl+Y         : Hoàn tác / Làm lại (global: Ctrl+Shift+Z / Y)
   Ctrl+Shift+H            : Ẩn / Hiện mực tạm thời
   Ctrl+Shift+X            : Xóa sạch trang hiện tại (hoàn tác được!)
-  Ctrl+Shift+S            : Chụp màn hình (tự Copy Clipboard + lưu PNG)
+  Ctrl+Shift+S            : Chụp màn hình (Kéo chọn vùng / Shift vuông /
+                            Enter toàn màn / C chỉ copy Clipboard / Độ trễ)
+  Nút tròn khi thu gọn    : Kéo thả tự do (tự bám mép) • Nhấp để mở thanh
   Ctrl+Shift+G            : Ghost Mode (ẩn/hiện thanh công cụ)
   Ctrl+Alt+Shift+Q        : Thoát khẩn cấp
 

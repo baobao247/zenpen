@@ -184,6 +184,30 @@ pub fn render_snip_overlay(
                     ui.stroke_path(&p, &paint, &st, Transform::identity(), None);
                 }
             }
+            // Crisp L-shaped corner brackets for pixel-accurate framing.
+            let arm = (14.0 * dpi_scale.max(1.0))
+                .min(((x1 - x0) as f32) * 0.35)
+                .min(((y1 - y0) as f32) * 0.35);
+            let mut bpb = PathBuilder::new();
+            let (fx0, fy0, fx1, fy1) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+            bpb.move_to(fx0, fy0 + arm); bpb.line_to(fx0, fy0); bpb.line_to(fx0 + arm, fy0);
+            bpb.move_to(fx1 - arm, fy0); bpb.line_to(fx1, fy0); bpb.line_to(fx1, fy0 + arm);
+            bpb.move_to(fx0, fy1 - arm); bpb.line_to(fx0, fy1); bpb.line_to(fx0 + arm, fy1);
+            bpb.move_to(fx1 - arm, fy1); bpb.line_to(fx1, fy1); bpb.line_to(fx1, fy1 - arm);
+            if let Some(bp) = bpb.finish() {
+                let mut bp_paint = Paint { anti_alias: false, ..Paint::default() };
+                bp_paint.set_color_rgba8(248, 250, 252, 245);
+                ui.stroke_path(
+                    &bp,
+                    &bp_paint,
+                    &Stroke {
+                        width: 3.0 * dpi_scale.max(1.0),
+                        ..Stroke::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
             let badge = format!("{} × {}", x1 - x0, y1 - y0);
             let fs = 12.5 * dpi_scale.max(1.0);
             let (tw, th) = measure_text(&badge, fs, "Segoe UI");
@@ -216,6 +240,32 @@ pub fn render_snip_overlay(
             );
         }
     } else {
+        // Subtle live crosshair guide before dragging for pixel-aligned crops.
+        if drag_cur.0 >= 0.0
+            && drag_cur.1 >= 0.0
+            && drag_cur.0 <= snap.width as f32
+            && drag_cur.1 <= snap.height as f32
+        {
+            let mut ch_pb = PathBuilder::new();
+            ch_pb.move_to(0.0, drag_cur.1);
+            ch_pb.line_to(snap.width as f32, drag_cur.1);
+            ch_pb.move_to(drag_cur.0, 0.0);
+            ch_pb.line_to(drag_cur.0, snap.height as f32);
+            if let Some(ch_p) = ch_pb.finish() {
+                let mut ch_paint = Paint { anti_alias: false, ..Paint::default() };
+                ch_paint.set_color_rgba8(56, 189, 248, 130);
+                ui.stroke_path(
+                    &ch_p,
+                    &ch_paint,
+                    &Stroke {
+                        width: 1.0 * dpi_scale.max(1.0),
+                        ..Stroke::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
         // Top-center subtle instruction pill.
         let fs = 13.5 * dpi_scale.max(1.0);
         let (tw, th) = measure_text(hint, fs, "Segoe UI");
@@ -377,5 +427,46 @@ fn unix_timestamp_string() -> String {
             .unwrap_or_default()
             .as_secs();
         secs.to_string()
+    }
+}
+
+/// Opens the native Windows folder picker dialog (zero console window, pure Win32).
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn browse_for_folder(owner: HWND, title: &str) -> Option<String> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+        BROWSEINFOW,
+    };
+
+    let title_w = crate::win32::wide_null(title);
+    let bi = BROWSEINFOW {
+        hwndOwner: owner,
+        pidlRoot: ptr::null_mut(),
+        pszDisplayName: ptr::null_mut(),
+        lpszTitle: title_w.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        lpfn: None,
+        lParam: 0,
+        iImage: 0,
+    };
+    unsafe {
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 260];
+        let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
+        CoTaskMemFree(pidl as *const std::ffi::c_void);
+        if ok == 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let path = String::from_utf16_lossy(&buf[..len]);
+        if path.trim().is_empty() {
+            None
+        } else {
+            Some(path)
+        }
     }
 }

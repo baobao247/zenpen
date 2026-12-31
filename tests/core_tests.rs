@@ -689,3 +689,131 @@ fn test_betatest003_optimal_defaults_and_fade_style_roundtrip() {
     assert_eq!(loaded.fade_style, FadeStyle::Uniform);
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn test_betatest004_dot_free_laser_styles() {
+    use zenpen::config::LaserStyle;
+    use zenpen::renderer::canvas::render_timed_laser;
+
+    let t0 = Instant::now();
+    let pts = vec![
+        StrokePoint::new(20.0, 60.0, 1.0),
+        StrokePoint::new(80.0, 30.0, 1.0),
+        StrokePoint::new(150.0, 90.0, 1.0),
+        StrokePoint::new(220.0, 50.0, 1.0),
+    ];
+    let times = vec![
+        t0,
+        t0 + Duration::from_millis(200),
+        t0 + Duration::from_millis(400),
+        t0 + Duration::from_millis(600),
+    ];
+    let now = t0 + Duration::from_millis(700);
+
+    for style in [LaserStyle::NeonGlow, LaserStyle::CrispBeam, LaserStyle::CometTaper] {
+        let fs = FadingStroke::from_timed_points_styled(
+            pts.clone(),
+            times.clone(),
+            [255, 59, 92],
+            5.0,
+            2.0,
+            style,
+            1.2,
+        );
+        let mut pm = Pixmap::new(260, 130).unwrap();
+        render_timed_laser(&mut pm, &fs, now);
+        let lit = pm.data().as_chunks::<4>().0.iter().filter(|p| p[3] > 20).count();
+        assert!(lit > 500, "expected seamless laser pixels for {style:?}, got {lit}");
+
+        // 1-point and empty strokes must never panic.
+        let one = FadingStroke::from_timed_points_styled(
+            vec![StrokePoint::new(50.0, 50.0, 1.0)],
+            vec![t0],
+            [56, 189, 248],
+            5.0,
+            2.0,
+            style,
+            1.0,
+        );
+        render_timed_laser(&mut pm, &one, now);
+        let empty = FadingStroke::from_timed_points_styled(
+            vec![],
+            vec![],
+            [56, 189, 248],
+            5.0,
+            2.0,
+            style,
+            1.0,
+        );
+        render_timed_laser(&mut pm, &empty, now);
+    }
+}
+
+#[test]
+fn test_zero_pop_smooth_stroke_continuity() {
+    use zenpen::config::FadeStyle;
+    use zenpen::geometry::sample_smooth_stroke;
+    use zenpen::renderer::canvas::render_fading_item;
+    use zenpen::state::FadingItem;
+
+    let raw = vec![
+        StrokePoint::new(20.0, 50.0, 0.8),
+        StrokePoint::new(100.0, 20.0, 1.1),
+        StrokePoint::new(220.0, 50.0, 0.9),
+    ];
+    let sampled = sample_smooth_stroke(&raw);
+    assert!(sampled.len() > 20, "expected smooth subdivided spline, got {}", sampled.len());
+    assert!(sampled.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.pressure.is_finite()));
+
+    let t0 = Instant::now();
+    let item = DrawableItem::new_freehand(raw, [56, 189, 248], 8.0, false);
+    let fi = FadingItem::with_style(item, t0, 1.0, 1.8, FadeStyle::HeadToTail);
+
+    let mut pm_hold = Pixmap::new(260, 100).unwrap();
+    let mut pm_fade_start = Pixmap::new(260, 100).unwrap();
+    render_fading_item(&mut pm_hold, &fi, t0 + Duration::from_millis(1000), 0.32);
+    render_fading_item(&mut pm_fade_start, &fi, t0 + Duration::from_millis(1002), 0.32);
+
+    // At the exact tail pixel, alpha must be virtually identical (zero visual pop!).
+    let tail_hold = pm_hold.data()[(50 * 260 + 215) * 4 + 3] as i32;
+    let tail_start = pm_fade_start.data()[(50 * 260 + 215) * 4 + 3] as i32;
+    assert!(
+        (tail_hold - tail_start).abs() <= 2,
+        "expected zero pop at fade start: hold={tail_hold} vs start={tail_start}"
+    );
+}
+
+#[test]
+fn test_betatest004_config_roundtrip() {
+    use zenpen::config::LaserStyle;
+    let tmp = std::env::temp_dir().join("zenpen_test_betatest004.toml");
+    let cfg = AppConfig {
+        laser_style: LaserStyle::CometTaper,
+        laser_width_scale: 1.6,
+        auto_fade_duration_secs: 2.8,
+        screenshot_save_file: false,
+        screenshot_include_ink: false,
+        screenshot_delay_secs: 3,
+        ..AppConfig::default()
+    };
+    cfg.save_to(&tmp).expect("save");
+    let loaded = AppConfig::load_from(&tmp);
+    assert_eq!(loaded.laser_style, LaserStyle::CometTaper);
+    assert!((loaded.laser_width_scale - 1.6).abs() < 0.01);
+    assert!((loaded.auto_fade_duration_secs - 2.8).abs() < 0.01);
+    assert!(!loaded.screenshot_save_file);
+    assert!(!loaded.screenshot_include_ink);
+    assert_eq!(loaded.screenshot_delay_secs, 3);
+
+    let mut invalid = AppConfig {
+        laser_width_scale: 99.0,
+        auto_fade_duration_secs: 0.01,
+        screenshot_delay_secs: 7,
+        ..AppConfig::default()
+    };
+    invalid.sanitize();
+    assert!((invalid.laser_width_scale - 2.2).abs() < 0.01);
+    assert!((invalid.auto_fade_duration_secs - 0.6).abs() < 0.01);
+    assert_eq!(invalid.screenshot_delay_secs, 0);
+    let _ = std::fs::remove_file(&tmp);
+}
